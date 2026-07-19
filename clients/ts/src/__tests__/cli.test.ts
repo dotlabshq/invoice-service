@@ -1,0 +1,117 @@
+/// <reference types="vitest/globals" />
+import { beforeAll, afterEach, afterAll, describe, it, expect } from 'vitest'
+import { http, HttpResponse } from 'msw'
+import { run, mocks, server } from './helpers.js'
+import { TEST_BASE } from './helpers.js'
+
+beforeAll(() => server.listen({ onUnhandledRequest: 'warn' }))
+afterEach(() => server.resetHandlers())
+afterAll(() => server.close())
+
+const DRAFT = {
+  id: '019f6a3e-1111-7c71-beff-496d1be3fd1f',
+  shortId: 'inv9x2',
+  number: null,
+  status: 'draft',
+  customerId: 'cst1',
+  customerName: 'Acme Co',
+  currency: 'USD',
+  lines: [{ description: 'Consulting', quantity: 10, unitPriceCents: 15000, amountCents: 150000, productId: null }],
+  subtotalCents: 150000,
+  totalCents: 150000,
+  amountPaidCents: 0,
+  balanceCents: 150000,
+  issuedAt: null,
+  dueAt: null,
+  createdAt: 1784200000000,
+  updatedAt: 1784200000000,
+}
+const FINAL = { ...DRAFT, number: 1, status: 'finalized', issuedAt: 1784200000000 }
+const PAID = { ...FINAL, status: 'paid', amountPaidCents: 150000, balanceCents: 0 }
+
+describe('dtab invoices (list)', () => {
+  it('columns incl. NO/STATUS/TOTAL/BALANCE, draft NO shows —', async () => {
+    mocks.mockGet('/v1/invoices', { invoices: [DRAFT, FINAL] })
+    const r = await run(['invoices'])
+    expect(r.exitCode).toBe(0)
+    expect(r.stdout).toContain('inv9x2')
+    expect(r.stdout).toContain('Acme Co')
+    expect(r.stdout).toContain('1500.00 USD') // 150000 cents
+    expect(r.stdout).toContain('#1') // finalized number
+    expect(r.stdout).toContain('—') // draft number
+  })
+
+  it('inv + invoice aliases list', async () => {
+    mocks.mockGet('/v1/invoices', { invoices: [DRAFT] })
+    expect((await run(['inv'])).stdout).toContain('inv9x2')
+    mocks.mockGet('/v1/invoices', { invoices: [DRAFT] })
+    expect((await run(['invoice'])).stdout).toContain('inv9x2')
+  })
+
+  it('--status filter passes through', async () => {
+    let seen = ''
+    server.use(http.get(`${TEST_BASE}/v1/invoices`, ({ request }) => {
+      seen = new URL(request.url).search
+      return HttpResponse.json({ invoices: [] })
+    }))
+    await run(['invoices', '--status', 'finalized'])
+    expect(seen).toContain('status=finalized')
+  })
+})
+
+describe('dtab invoices create', () => {
+  it('parses --line "desc|qty|price" → cents, sends customer + currency', async () => {
+    const cap = mocks.mockPostCapture('/v1/invoices', { invoice: DRAFT })
+    const r = await run(['invoices', 'create', '--customer', 'cst1', '--currency', 'USD', '--line', 'Consulting|10|150.00'])
+    expect(r.exitCode).toBe(0)
+    const body = cap.body as Record<string, unknown>
+    expect(body.customerId).toBe('cst1')
+    expect(body.currency).toBe('USD')
+    expect(body.lines).toEqual([{ description: 'Consulting', quantity: 10, unitPriceCents: 15000 }])
+  })
+
+  it('rejects malformed --line', async () => {
+    const r = await run(['invoices', 'create', '--customer', 'c', '--currency', 'USD', '--line', 'bad-line'])
+    expect(r.exitCode).not.toBe(0)
+    expect(r.stderr).toContain('description|qty|unitPrice')
+  })
+
+  it('rejects sub-cent unit price', async () => {
+    const r = await run(['invoices', 'create', '--customer', 'c', '--currency', 'USD', '--line', 'X|1|1.999'])
+    expect(r.exitCode).not.toBe(0)
+    expect(r.stderr).toContain('sub-cent')
+  })
+})
+
+describe('dtab invoices get / finalize / pay / void', () => {
+  it('get shows lines table + totals + balance', async () => {
+    mocks.mockGet('/v1/invoices/inv9x2', { invoice: FINAL })
+    const r = await run(['invoices', 'get', 'inv9x2'])
+    expect(r.stdout).toContain('Consulting')
+    expect(r.stdout).toContain('1500.00 USD')
+    expect(r.stdout).toContain('#1')
+  })
+
+  it('finalize posts to /finalize, shows number', async () => {
+    mocks.mockPost('/v1/invoices/inv9x2/finalize', { invoice: FINAL })
+    const r = await run(['invoices', 'finalize', 'inv9x2'])
+    expect(r.stdout).toContain('#1')
+  })
+
+  it('pay converts --amount to cents, posts payment', async () => {
+    const cap = mocks.mockPostCapture('/v1/invoices/inv9x2/payments', { invoice: PAID })
+    const r = await run(['invoices', 'pay', 'inv9x2', '--amount', '1500.00', '--method', 'bank'])
+    expect(r.exitCode).toBe(0)
+    const body = cap.body as Record<string, unknown>
+    expect(body.amountCents).toBe(150000)
+    expect(body.method).toBe('bank')
+    expect(r.stdout).toContain('paid')
+  })
+
+  it('void posts to /void', async () => {
+    mocks.mockPost('/v1/invoices/inv9x2/void', { invoice: { ...FINAL, status: 'void' } })
+    const r = await run(['invoices', 'void', 'inv9x2', '--reason', 'mistake'])
+    expect(r.exitCode).toBe(0)
+    expect(r.stdout).toContain('inv9x2')
+  })
+})

@@ -1,0 +1,10 @@
+[app]
+name  = "invoice-service"
+image = "ghcr.io/dotlabshq/invoice-service:0.1.0"
+
+# invoice-service = the AR ledger, an org-scoped capability over the shared
+# foldbase (tenant = org id, set per request). Depends on org-service (PDP /
+# membership) and customers-service (customer resolution on create/update).
+[env]
+# FOLDBASE_SERVICE_URL, FOLDBASE_TOKEN — injected at deploy.
+# ORG_SERVICE_URL, CUSTOMERS_SERVICE_URL — injected via service bindings.
