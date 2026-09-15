@@ -23,7 +23,7 @@ function resolveBase(name: string, gatewayPath: string): string {
 
 // org-service (PDP / membership) + customers-service (customer resolution).
 const orgBaseUrl = resolveBase('org', '/org')
-const customersBaseUrl = resolveBase('customers', '')
+const customersBaseUrl = resolveBase('customers', '/customers')
 
 const root = new Hono()
 root.use('*', logger())

@@ -58,6 +58,11 @@ export interface HttpClient {
  * service validates + owns the ledger math. Every call carries the org id
  * (X-Org-Id) — invoices are per-org, and the identity JWT is org-less (ADR-009).
  */
+/**
+ * Paths here are the service's own — `/invoices`, not `/v1/invoices`. A gateway
+ * publishes the service at `/v1/<name>` and strips that prefix (ADR-042 §4), so
+ * the client says what the service serves and `baseUrl` says where it is.
+ */
 export class InvoiceClient {
   private readonly baseUrl: string
   private readonly fetchImpl: typeof fetch
@@ -115,31 +120,31 @@ export class InvoiceClient {
     if (opts.offset !== undefined) q.set('offset', String(opts.offset))
     if (opts.status) q.set('status', opts.status)
     const qs = q.toString()
-    const { invoices } = await this.api<{ invoices: Invoice[] }>('GET', `/v1/invoices${qs ? `?${qs}` : ''}`)
+    const { invoices } = await this.api<{ invoices: Invoice[] }>('GET', `/invoices${qs ? `?${qs}` : ''}`)
     return invoices
   }
   async get(ref: string): Promise<Invoice> {
-    const { invoice } = await this.api<{ invoice: Invoice }>('GET', `/v1/invoices/${ref}`)
+    const { invoice } = await this.api<{ invoice: Invoice }>('GET', `/invoices/${ref}`)
     return invoice
   }
   async create(input: CreateInvoiceInput): Promise<Invoice> {
-    const { invoice } = await this.api<{ invoice: Invoice }>('POST', '/v1/invoices', input)
+    const { invoice } = await this.api<{ invoice: Invoice }>('POST', '/invoices', input)
     return invoice
   }
   async update(ref: string, input: UpdateInvoiceInput): Promise<Invoice> {
-    const { invoice } = await this.api<{ invoice: Invoice }>('PATCH', `/v1/invoices/${ref}`, input)
+    const { invoice } = await this.api<{ invoice: Invoice }>('PATCH', `/invoices/${ref}`, input)
     return invoice
   }
   async finalize(ref: string, input: FinalizeInvoiceInput = {}): Promise<Invoice> {
-    const { invoice } = await this.api<{ invoice: Invoice }>('POST', `/v1/invoices/${ref}/finalize`, input)
+    const { invoice } = await this.api<{ invoice: Invoice }>('POST', `/invoices/${ref}/finalize`, input)
     return invoice
   }
   async recordPayment(ref: string, input: RecordPaymentInput): Promise<Invoice> {
-    const { invoice } = await this.api<{ invoice: Invoice }>('POST', `/v1/invoices/${ref}/payments`, input)
+    const { invoice } = await this.api<{ invoice: Invoice }>('POST', `/invoices/${ref}/payments`, input)
     return invoice
   }
   async void(ref: string, reason?: string): Promise<Invoice> {
-    const { invoice } = await this.api<{ invoice: Invoice }>('POST', `/v1/invoices/${ref}/void`, { reason: reason ?? '' })
+    const { invoice } = await this.api<{ invoice: Invoice }>('POST', `/invoices/${ref}/void`, { reason: reason ?? '' })
     return invoice
   }
 
@@ -151,13 +156,13 @@ export class InvoiceClient {
     if (opts.limit !== undefined) q.set('limit', String(opts.limit))
     if (opts.offset !== undefined) q.set('offset', String(opts.offset))
     const qs = q.toString()
-    const { transactions } = await this.api<{ transactions: Transaction[] }>('GET', `/v1/transactions${qs ? `?${qs}` : ''}`)
+    const { transactions } = await this.api<{ transactions: Transaction[] }>('GET', `/transactions${qs ? `?${qs}` : ''}`)
     return transactions
   }
 
   /** Transactions recorded against one invoice. */
   async invoiceTransactions(ref: string): Promise<Transaction[]> {
-    const { transactions } = await this.api<{ transactions: Transaction[] }>('GET', `/v1/invoices/${ref}/payments`)
+    const { transactions } = await this.api<{ transactions: Transaction[] }>('GET', `/invoices/${ref}/payments`)
     return transactions
   }
 }

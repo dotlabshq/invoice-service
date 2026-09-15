@@ -39,6 +39,11 @@ function fail(err: unknown): never {
  * customer ref is resolved + validated against customers-service (forwarding the
  * caller's token) and its name snapshotted onto the invoice (an invoice is a
  * point-in-time record). `orgBaseUrl` / `customersBaseUrl` are injected.
+ *
+ * Routes live at the service ROOT. A gateway publishes the realm at
+ * `/v1/invoice/...` and strips that prefix (ADR-042 §4), so the service never
+ * encodes where it happens to be mounted; app.ts also mounts them under `/v1`
+ * for callers that predate the gateway.
  */
 export function invoicesRouter(store: Store, orgBaseUrl: string, customersBaseUrl: string) {
   const app = new Hono()
@@ -94,7 +99,7 @@ export function invoicesRouter(store: Store, orgBaseUrl: string, customersBaseUr
     }
   }
 
-  app.get('/v1/invoices', async (c) => {
+  app.get('/invoices', async (c) => {
     const limit = Math.min(parseInt(c.req.query('limit') ?? '50', 10) || 50, 500)
     const offset = parseInt(c.req.query('offset') ?? '0', 10) || 0
     const status = c.req.query('status')
@@ -103,33 +108,33 @@ export function invoicesRouter(store: Store, orgBaseUrl: string, customersBaseUr
 
   // The transaction ledger (all org money movements). Registered before the
   // /:ref route so `transactions` isn't captured as an invoice ref.
-  app.get('/v1/transactions', async (c) => {
+  app.get('/transactions', async (c) => {
     const limit = Math.min(parseInt(c.req.query('limit') ?? '100', 10) || 100, 1000)
     const offset = parseInt(c.req.query('offset') ?? '0', 10) || 0
     return c.json({ transactions: await store.listTransactions(orgOf(c), { limit, offset }) })
   })
 
-  app.get('/v1/invoices/:ref', async (c) => {
+  app.get('/invoices/:ref', async (c) => {
     const invoice = await store.getInvoice(orgOf(c), c.req.param('ref'))
     if (!invoice) return c.json({ error: 'not_found', message: 'Invoice not found' }, 404)
     return c.json({ invoice })
   })
 
   // Transactions for one invoice.
-  app.get('/v1/invoices/:ref/payments', async (c) => {
+  app.get('/invoices/:ref/payments', async (c) => {
     const invoice = await store.getInvoice(orgOf(c), c.req.param('ref'))
     if (!invoice) return c.json({ error: 'not_found', message: 'Invoice not found' }, 404)
     return c.json({ transactions: await store.listTransactions(orgOf(c), { invoiceId: invoice.id }) })
   })
 
-  app.post('/v1/invoices', zValidator('json', CreateSchema), async (c) => {
+  app.post('/invoices', zValidator('json', CreateSchema), async (c) => {
     const body = c.req.valid('json')
     const customer = await resolveCustomer(orgOf(c), bearerOf(c), body.customerId).catch(fail)
     const invoice = await store.createInvoice(orgOf(c), { ...body, customerId: customer.id, customerName: customer.name }, actorOf(c)).catch(fail)
     return c.json({ invoice }, 201)
   })
 
-  app.patch('/v1/invoices/:ref', zValidator('json', UpdateSchema), async (c) => {
+  app.patch('/invoices/:ref', zValidator('json', UpdateSchema), async (c) => {
     const body = c.req.valid('json')
     const patch: Parameters<Store['updateInvoice']>[2] = { ...(body.lines ? { lines: body.lines } : {}) }
     if (body.customerId !== undefined) {
@@ -141,17 +146,17 @@ export function invoicesRouter(store: Store, orgBaseUrl: string, customersBaseUr
     return c.json({ invoice })
   })
 
-  app.post('/v1/invoices/:ref/finalize', zValidator('json', FinalizeSchema), async (c) => {
+  app.post('/invoices/:ref/finalize', zValidator('json', FinalizeSchema), async (c) => {
     const invoice = await store.finalizeInvoice(orgOf(c), c.req.param('ref'), c.req.valid('json'), actorOf(c)).catch(fail)
     return c.json({ invoice })
   })
 
-  app.post('/v1/invoices/:ref/payments', zValidator('json', PaymentSchema), async (c) => {
+  app.post('/invoices/:ref/payments', zValidator('json', PaymentSchema), async (c) => {
     const invoice = await store.recordPayment(orgOf(c), c.req.param('ref'), c.req.valid('json'), actorOf(c)).catch(fail)
     return c.json({ invoice })
   })
 
-  app.post('/v1/invoices/:ref/void', zValidator('json', VoidSchema), async (c) => {
+  app.post('/invoices/:ref/void', zValidator('json', VoidSchema), async (c) => {
     const invoice = await store.voidInvoice(orgOf(c), c.req.param('ref'), c.req.valid('json').reason ?? '', actorOf(c)).catch(fail)
     return c.json({ invoice })
   })

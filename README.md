@@ -20,15 +20,25 @@ row to the **transaction ledger** (`read_transactions`, one row per money moveme
 
 | Method | Path | |
 |---|---|---|
-| `GET` | `/v1/invoices` | list (`?status`, `?limit&offset`) |
-| `GET` | `/v1/invoices/:ref` | one invoice (lines, totals, balance) |
-| `POST` | `/v1/invoices` | create draft (resolves the customer) |
-| `PATCH` | `/v1/invoices/:ref` | edit draft |
-| `POST` | `/v1/invoices/:ref/finalize` | assign number + freeze |
-| `POST` | `/v1/invoices/:ref/payments` | record a payment |
-| `POST` | `/v1/invoices/:ref/void` | void |
-| `GET` | `/v1/invoices/:ref/payments` | this invoice's transactions |
-| `GET` | `/v1/transactions` | the org's whole payment ledger |
+| `GET` | `/invoices` | list (`?status`, `?limit&offset`) |
+| `GET` | `/invoices/:ref` | one invoice (lines, totals, balance) |
+| `POST` | `/invoices` | create draft (resolves the customer) |
+| `PATCH` | `/invoices/:ref` | edit draft |
+| `POST` | `/invoices/:ref/finalize` | assign number + freeze |
+| `POST` | `/invoices/:ref/payments` | record a payment |
+| `POST` | `/invoices/:ref/void` | void |
+| `GET` | `/invoices/:ref/payments` | this invoice's transactions |
+| `GET` | `/transactions` | the org's whole payment ledger |
+
+## The org is resolved, not taken at its word
+
+`X-Org-Id` may name an organization by id, slug or short id (ADR-042 §3) — a
+console sends the id it has, a CLI that ran `use acme` sends the slug. The org
+id is also the storage tenant, and invoice numbers are consecutive *per tenant*,
+so taking the header verbatim would give one organization two number sequences.
+
+The PDP answers with the scope it resolved, and that canonical id is what this
+service stores against.
 
 ## Env
 

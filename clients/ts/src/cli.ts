@@ -70,7 +70,7 @@ export function buildInvoiceCommand(deps: InvoiceCliDeps): Command {
 
   const listInvoices = async (opts: { output: string; status?: string }) => {
     const q = opts.status ? `?status=${encodeURIComponent(opts.status)}` : ''
-    const res = await http.get<{ invoices: InvoiceRow[] }>(`/v1/invoices${q}`).catch(die)
+    const res = await http.get<{ invoices: InvoiceRow[] }>(`/invoices${q}`).catch(die)
     printOutput(res.invoices, opts.output, (wide) => {
       table(res.invoices, [
         { key: 'shortId', label: 'ID' },
@@ -116,7 +116,7 @@ export function buildInvoiceCommand(deps: InvoiceCliDeps): Command {
       .requiredOption('--line <spec...>', 'Line "description|qty|unitPrice" (repeatable)')
       .action(async (opts: { customer: string; currency: string; line: string[] }) => {
         const lines = opts.line.map(parseLine)
-        const res = await http.post<{ invoice: InvoiceRow }>('/v1/invoices', {
+        const res = await http.post<{ invoice: InvoiceRow }>('/invoices', {
           customerId: opts.customer,
           currency: opts.currency,
           lines,
@@ -131,7 +131,7 @@ export function buildInvoiceCommand(deps: InvoiceCliDeps): Command {
       .description('Show invoice details (lines, totals, balance)')
       .option(...outputOption())
       .action(async (ref: string, opts: { output: string }) => {
-        const res = await http.get<{ invoice: Record<string, unknown> }>(`/v1/invoices/${ref}`).catch(die)
+        const res = await http.get<{ invoice: Record<string, unknown> }>(`/invoices/${ref}`).catch(die)
         const inv = res.invoice as Record<string, unknown>
         const cur = String(inv['currency'])
         printOutput(inv, opts.output, () => {
@@ -174,7 +174,7 @@ export function buildInvoiceCommand(deps: InvoiceCliDeps): Command {
         if (opts.customer !== undefined) body['customerId'] = opts.customer
         if (opts.line !== undefined) body['lines'] = opts.line.map(parseLine)
         if (!Object.keys(body).length) fatal('Provide --customer and/or --line')
-        const res = await http.patch<{ invoice: InvoiceRow }>(`/v1/invoices/${ref}`, body).catch(die)
+        const res = await http.patch<{ invoice: InvoiceRow }>(`/invoices/${ref}`, body).catch(die)
         success('Draft updated.')
         kv([['id', res.invoice.shortId], ['total', fmtMoney(res.invoice.totalCents, res.invoice.currency)]])
       }),
@@ -191,7 +191,7 @@ export function buildInvoiceCommand(deps: InvoiceCliDeps): Command {
           if (Number.isNaN(ms)) fatal(`--due is not a valid date: '${opts.due}'`)
           body['dueAt'] = ms
         }
-        const res = await http.post<{ invoice: InvoiceRow }>(`/v1/invoices/${ref}/finalize`, body).catch(die)
+        const res = await http.post<{ invoice: InvoiceRow }>(`/invoices/${ref}/finalize`, body).catch(die)
         success(`Invoice finalized: #${res.invoice.number}`)
         kv([['id', res.invoice.shortId], ['number', `#${res.invoice.number}`], ['total', fmtMoney(res.invoice.totalCents, res.invoice.currency)], ['balance', fmtMoney(res.invoice.balanceCents, res.invoice.currency)]])
       }),
@@ -204,7 +204,7 @@ export function buildInvoiceCommand(deps: InvoiceCliDeps): Command {
       .option('--method <method>', 'e.g. bank, cash, card')
       .option('--ref <reference>', 'External payment reference')
       .action(async (ref: string, opts: { amount: string; method?: string; ref?: string }) => {
-        const res = await http.post<{ invoice: InvoiceRow }>(`/v1/invoices/${ref}/payments`, {
+        const res = await http.post<{ invoice: InvoiceRow }>(`/invoices/${ref}/payments`, {
           amountCents: toCents(opts.amount),
           ...(opts.method ? { method: opts.method } : {}),
           ...(opts.ref ? { reference: opts.ref } : {}),
@@ -219,7 +219,7 @@ export function buildInvoiceCommand(deps: InvoiceCliDeps): Command {
       .description('Void a finalized invoice')
       .option('--reason <reason>', 'Reason')
       .action(async (ref: string, opts: { reason?: string }) => {
-        const res = await http.post<{ invoice: InvoiceRow }>(`/v1/invoices/${ref}/void`, { reason: opts.reason ?? '' }).catch(die)
+        const res = await http.post<{ invoice: InvoiceRow }>(`/invoices/${ref}/void`, { reason: opts.reason ?? '' }).catch(die)
         success(`Invoice voided: ${res.invoice.shortId}`)
       }),
   )
@@ -233,7 +233,7 @@ export function buildInvoiceCommand(deps: InvoiceCliDeps): Command {
       .description('List payments / transactions (the money ledger)')
       .option(...outputOption())
       .action(async (ref: string | undefined, opts: { output: string }) => {
-        const path = ref ? `/v1/invoices/${ref}/payments` : '/v1/transactions'
+        const path = ref ? `/invoices/${ref}/payments` : '/transactions'
         const res = await http.get<{ transactions: TxnRow[] }>(path).catch(die)
         printOutput(res.transactions, opts.output, (wide) => {
           table(res.transactions, [
