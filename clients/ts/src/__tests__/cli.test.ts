@@ -31,7 +31,7 @@ const PAID = { ...FINAL, status: 'paid', amountPaidCents: 150000, balanceCents: 
 
 describe('dtab invoices (list)', () => {
   it('columns incl. NO/STATUS/TOTAL/BALANCE, draft NO shows —', async () => {
-    mocks.mockGet('/v1/invoices', { invoices: [DRAFT, FINAL] })
+    mocks.mockGet('/invoices', { invoices: [DRAFT, FINAL] })
     const r = await run(['invoices'])
     expect(r.exitCode).toBe(0)
     expect(r.stdout).toContain('inv9x2')
@@ -42,15 +42,15 @@ describe('dtab invoices (list)', () => {
   })
 
   it('inv + invoice aliases list', async () => {
-    mocks.mockGet('/v1/invoices', { invoices: [DRAFT] })
+    mocks.mockGet('/invoices', { invoices: [DRAFT] })
     expect((await run(['inv'])).stdout).toContain('inv9x2')
-    mocks.mockGet('/v1/invoices', { invoices: [DRAFT] })
+    mocks.mockGet('/invoices', { invoices: [DRAFT] })
     expect((await run(['invoice'])).stdout).toContain('inv9x2')
   })
 
   it('--status filter passes through', async () => {
     let seen = ''
-    server.use(http.get(`${TEST_BASE}/v1/invoices`, ({ request }) => {
+    server.use(http.get(`${TEST_BASE}/invoices`, ({ request }) => {
       seen = new URL(request.url).search
       return HttpResponse.json({ invoices: [] })
     }))
@@ -61,7 +61,7 @@ describe('dtab invoices (list)', () => {
 
 describe('dtab invoices create', () => {
   it('parses --line "desc|qty|price" → cents, sends customer + currency', async () => {
-    const cap = mocks.mockPostCapture('/v1/invoices', { invoice: DRAFT })
+    const cap = mocks.mockPostCapture('/invoices', { invoice: DRAFT })
     const r = await run(['invoices', 'create', '--customer', 'cst1', '--currency', 'USD', '--line', 'Consulting|10|150.00'])
     expect(r.exitCode).toBe(0)
     const body = cap.body as Record<string, unknown>
@@ -85,7 +85,7 @@ describe('dtab invoices create', () => {
 
 describe('dtab invoices get / finalize / pay / void', () => {
   it('get shows lines table + totals + balance', async () => {
-    mocks.mockGet('/v1/invoices/inv9x2', { invoice: FINAL })
+    mocks.mockGet('/invoices/inv9x2', { invoice: FINAL })
     const r = await run(['invoices', 'get', 'inv9x2'])
     expect(r.stdout).toContain('Consulting')
     expect(r.stdout).toContain('1500.00 USD')
@@ -93,13 +93,13 @@ describe('dtab invoices get / finalize / pay / void', () => {
   })
 
   it('finalize posts to /finalize, shows number', async () => {
-    mocks.mockPost('/v1/invoices/inv9x2/finalize', { invoice: FINAL })
+    mocks.mockPost('/invoices/inv9x2/finalize', { invoice: FINAL })
     const r = await run(['invoices', 'finalize', 'inv9x2'])
     expect(r.stdout).toContain('#1')
   })
 
   it('pay converts --amount to cents, posts payment', async () => {
-    const cap = mocks.mockPostCapture('/v1/invoices/inv9x2/payments', { invoice: PAID })
+    const cap = mocks.mockPostCapture('/invoices/inv9x2/payments', { invoice: PAID })
     const r = await run(['invoices', 'pay', 'inv9x2', '--amount', '1500.00', '--method', 'bank'])
     expect(r.exitCode).toBe(0)
     const body = cap.body as Record<string, unknown>
@@ -109,7 +109,7 @@ describe('dtab invoices get / finalize / pay / void', () => {
   })
 
   it('void posts to /void', async () => {
-    mocks.mockPost('/v1/invoices/inv9x2/void', { invoice: { ...FINAL, status: 'void' } })
+    mocks.mockPost('/invoices/inv9x2/void', { invoice: { ...FINAL, status: 'void' } })
     const r = await run(['invoices', 'void', 'inv9x2', '--reason', 'mistake'])
     expect(r.exitCode).toBe(0)
     expect(r.stdout).toContain('inv9x2')
