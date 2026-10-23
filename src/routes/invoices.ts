@@ -70,7 +70,7 @@ export function invoicesRouter(store: Store, orgBaseUrl: string, customersBaseUr
     try {
       const { role, via } = await org.effectiveRole(orgRef)
       if (role === 'none') return c.json({ error: 'forbidden', message: 'Not a member of this org' }, 403)
-      c.set('orgId' as never, (via?.scopeId ?? orgRef) as never)
+      c.set('orgId' as never, (via?.scope_id ?? orgRef) as never)
       c.set('bearer' as never, bearer as never)
     } catch (e) {
       if (e instanceof OrgError && e.status === 404) {
