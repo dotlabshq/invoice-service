@@ -1,0 +1,150 @@
+/** The invoice tools: names, access, permissions, inputs, what they call, what a model is told. */
+import { Client } from '@modelcontextprotocol/sdk/client/index.js'
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
+import { describe, expect, it } from 'vitest'
+import { composeTools, runStdio } from '@baseworks/mcp'
+import { InvoiceError } from '../client.js'
+import { invoiceTools } from '../mcp.js'
+
+const calls: Array<[string, ...unknown[]]> = []
+const fake = {
+  list: async (o: unknown) => { calls.push(['list', o]); return [{ id: 'i1' }] },
+  get: async (ref: string) => { calls.push(['get', ref]); if (ref === 'gone') throw new InvoiceError(404, 'not_found', 'Invoice not found'); return { id: 'i2', short_id: ref } },
+  create: async (a: unknown) => { calls.push(['create', a]); return { id: 'new', ...(a as object) } },
+  update: async (ref: string, a: unknown) => { calls.push(['update', ref, a]); return { id: ref } },
+  finalize: async (ref: string, a: unknown) => { calls.push(['finalize', ref, a]); return { id: ref, status: 'finalized' } },
+  recordPayment: async (ref: string, a: unknown) => { calls.push(['recordPayment', ref, a]); return { id: ref, status: 'paid' } },
+  void: async (ref: string, reason?: string) => { calls.push(['void', ref, reason]); return { id: ref, status: 'void' } },
+  transactions: async (o: unknown) => { calls.push(['transactions', o]); return [{ id: 't1' }] },
+  invoiceTransactions: async (ref: string) => { calls.push(['invoiceTransactions', ref]); return [{ id: 't2' }] },
+}
+
+async function session(over: Partial<Parameters<typeof runStdio>[0]> = {}) {
+  const [a, b] = InMemoryTransport.createLinkedPair()
+  await runStdio({ tools: composeTools(invoiceTools()), token: 'x.y.z', transport: a, clients: () => ({ invoice: fake }), ...over } as never)
+  const client = new Client({ name: 'c', version: '1' })
+  await client.connect(b)
+  calls.length = 0
+  return client
+}
+const out = (r: { content?: unknown }) => JSON.parse(((r.content as Array<{ text: string }>)[0]!).text)
+const refused = async (c: Client, name: string, args: Record<string, unknown>) => {
+  const r = await c.callTool({ name, arguments: args }).catch((e) => e)
+  return r instanceof Error || (r as { isError?: boolean }).isError
+}
+
+describe('the tool set', () => {
+  it('is invoice_<verb>, composes with itself once, and says read or write with the permission the service registered', () => {
+    const tools = invoiceTools()
+    expect(tools.map((t) => [t.name, t.access, t.permission])).toEqual([
+      ['invoice_list', 'read', 'invoice.read'], ['invoice_get', 'read', 'invoice.read'], ['invoice_transactions', 'read', 'invoice.read'],
+      ['invoice_create', 'write', 'invoice.write'], ['invoice_update', 'write', 'invoice.write'],
+      ['invoice_finalize', 'write', 'invoice.finalize'], ['invoice_record_payment', 'write', 'invoice.record_payment'], ['invoice_void', 'write', 'invoice.void'],
+    ])
+    expect(composeTools(tools)).toHaveLength(8)
+    expect(() => composeTools(tools, invoiceTools())).toThrow(/duplicate/)
+  })
+  it('permission names are the ones invoice-service registers', async () => {
+    const { INVOICE_ACTIONS } = await import('../../../../src/lib/org.js')
+    for (const t of invoiceTools()) expect(Object.keys(INVOICE_ACTIONS)).toContain(t.permission)
+    // and the access each tool declares is the one the manifest declares for it
+    for (const t of invoiceTools()) expect(INVOICE_ACTIONS[t.permission as keyof typeof INVOICE_ACTIONS].access, t.name).toBe(t.access)
+  })
+  it('descriptions are written for a model: what it returns, what it writes, what needs a confirmation', () => {
+    const d = Object.fromEntries(invoiceTools().map((t) => [t.name, t.description]))
+    expect(d['invoice_list']).toMatch(/balance_cents/)
+    expect(d['invoice_create']).toMatch(/WRITES/)
+    expect(d['invoice_create']).toMatch(/customer_not_found/)
+    expect(d['invoice_create']).toMatch(/integer cents/)
+    expect(d['invoice_finalize']).toMatch(/cannot be undone/)
+    expect(d['invoice_finalize']).toMatch(/confirm/i)
+    expect(d['invoice_record_payment']).toMatch(/reference/)
+    expect(d['invoice_void']).toMatch(/cannot be undone/)
+    for (const t of invoiceTools()) expect(t.description.length, t.name).toBeGreaterThan(120)
+  })
+})
+
+describe('through a real MCP client', () => {
+  it('lists the eight tools; reads are hinted read-only, writes are not', async () => {
+    const t = (await (await session()).listTools()).tools
+    expect(t).toHaveLength(8)
+    expect(t.find((x) => x.name === 'invoice_get')!.annotations).toMatchObject({ readOnlyHint: true })
+    for (const n of ['invoice_create', 'invoice_finalize', 'invoice_record_payment', 'invoice_void']) expect(t.find((x) => x.name === n)!.annotations, n).toMatchObject({ readOnlyHint: false })
+    expect((t.find((x) => x.name === 'invoice_create')!.inputSchema as { required?: string[] }).required).toEqual(['customer_id', 'currency', 'lines'])
+  })
+
+  it('list: a status and a page; defaults to 25', async () => {
+    const c = await session()
+    expect(out(await c.callTool({ name: 'invoice_list', arguments: { status: 'finalized', limit: 5, offset: 10 } }))).toEqual({ invoices: [{ id: 'i1' }] })
+    expect(calls).toEqual([['list', { limit: 5, offset: 10, status: 'finalized' }]])
+    calls.length = 0
+    await c.callTool({ name: 'invoice_list', arguments: {} })
+    expect(calls).toEqual([['list', { limit: 25 }]])
+    calls.length = 0
+    for (const args of [{ limit: 0 }, { limit: 101 }, { status: 'open' }]) expect(await refused(c, 'invoice_list', args), JSON.stringify(args)).toBeTruthy()
+    expect(calls).toEqual([])
+  })
+
+  it('get: a miss is a tool error carrying the service\'s code', async () => {
+    const c = await session()
+    expect(out(await c.callTool({ name: 'invoice_get', arguments: { ref: 'abc' } }))).toEqual({ invoice: { id: 'i2', short_id: 'abc' } })
+    const r = await c.callTool({ name: 'invoice_get', arguments: { ref: 'gone' } })
+    expect(r.isError).toBe(true)
+    expect(out(r)).toEqual({ error: 'not_found', status: 404, message: 'Invoice not found' })
+  })
+
+  it('transactions: one invoice\'s, or the organization\'s', async () => {
+    const c = await session()
+    expect(out(await c.callTool({ name: 'invoice_transactions', arguments: { ref: 'i1' } }))).toEqual({ transactions: [{ id: 't2' }] })
+    expect(out(await c.callTool({ name: 'invoice_transactions', arguments: { limit: 3 } }))).toEqual({ transactions: [{ id: 't1' }] })
+    expect(calls).toEqual([['invoiceTransactions', 'i1'], ['transactions', { limit: 3 }]])
+  })
+
+  it('create: lines in snake_case reach the client; what the API would refuse is refused here', async () => {
+    const c = await session()
+    const args = { customer_id: 'cus-1', currency: 'EUR', lines: [{ description: 'Consulting', quantity: 2.5, unit_price_cents: 15000, product_id: 'p1' }] }
+    expect(out(await c.callTool({ name: 'invoice_create', arguments: args })).invoice).toMatchObject({ id: 'new', customer_id: 'cus-1' })
+    expect(calls).toEqual([['create', args]])
+    calls.length = 0
+    for (const bad of [{}, { ...args, lines: [] }, { ...args, currency: 'EURO' }, { ...args, lines: [{ description: 'x', quantity: 0, unit_price_cents: 1 }] },
+      { ...args, lines: [{ description: 'x', quantity: 1, unit_price_cents: 1.5 }] }, { ...args, lines: [{ description: 'x', quantity: 1, unit_price_cents: -1 }] }, { ...args, customer_id: '' }]) {
+      expect(await refused(c, 'invoice_create', bad), JSON.stringify(bad)).toBeTruthy()
+    }
+    expect(calls).toEqual([])
+  })
+  it('create: an unknown customer is the service\'s error', async () => {
+    const c = await session({ clients: () => ({ invoice: { ...fake, create: async () => { throw new InvoiceError(404, 'customer_not_found', 'Customer not found: x') } } }) } as never)
+    const r = await c.callTool({ name: 'invoice_create', arguments: { customer_id: 'x', currency: 'EUR', lines: [{ description: 'a', quantity: 1, unit_price_cents: 1 }] } })
+    expect(r.isError).toBe(true)
+    expect(out(r)).toMatchObject({ error: 'customer_not_found', status: 404 })
+  })
+
+  it('update: the ref is split from the patch; nothing to change is refused', async () => {
+    const c = await session()
+    await c.callTool({ name: 'invoice_update', arguments: { ref: 'i1', customer_id: 'cus-2' } })
+    expect(calls).toEqual([['update', 'i1', { customer_id: 'cus-2' }]])
+    calls.length = 0
+    const none = await c.callTool({ name: 'invoice_update', arguments: { ref: 'i1' } })
+    expect(none.isError).toBe(true)
+    expect(out(none).error).toBe('nothing_to_update')
+    expect(calls).toEqual([])
+  })
+
+  it('finalize, record_payment, void: each calls the one client method with the rest of the arguments', async () => {
+    const c = await session()
+    await c.callTool({ name: 'invoice_finalize', arguments: { ref: 'i1', due_at: 5 } })
+    await c.callTool({ name: 'invoice_record_payment', arguments: { ref: 'i1', amount_cents: 100, method: 'bank', reference: 'R1' } })
+    await c.callTool({ name: 'invoice_void', arguments: { ref: 'i1', reason: 'oops' } })
+    expect(calls).toEqual([['finalize', 'i1', { due_at: 5 }], ['recordPayment', 'i1', { amount_cents: 100, method: 'bank', reference: 'R1' }], ['void', 'i1', 'oops']])
+    calls.length = 0
+    for (const bad of [{ ref: 'i1' }, { ref: 'i1', amount_cents: 0 }, { ref: 'i1', amount_cents: 1.5 }, { ref: 'i1', amount_cents: -5 }]) {
+      expect(await refused(c, 'invoice_record_payment', bad), JSON.stringify(bad)).toBeTruthy()
+    }
+    expect(calls).toEqual([])
+  })
+
+  it('a permission reader hides what the person may not do', async () => {
+    const c = await session({ permissions: async () => ['invoice.read', 'invoice.write'] })
+    expect((await c.listTools()).tools.map((x) => x.name)).toEqual(['invoice_list', 'invoice_get', 'invoice_transactions', 'invoice_create', 'invoice_update'])
+  })
+})
