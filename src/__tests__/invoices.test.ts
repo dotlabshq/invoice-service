@@ -5,9 +5,9 @@ import {
 
 type App = Awaited<ReturnType<typeof makeTestApp>>
 type Invoice = {
-  id: string; shortId: string; number: number | null; status: string
-  customerId: string; customerName: string | null; currency: string
-  subtotalCents: number; totalCents: number; amountPaidCents: number; balanceCents: number
+  id: string; short_id: string; number: number | null; status: string
+  customer_id: string; customer_name: string | null; currency: string
+  subtotal_cents: number; total_cents: number; amount_paid_cents: number; balance_cents: number
 }
 
 let fb: TestFoldBase
@@ -21,14 +21,14 @@ const json = <T>(res: Response) => res.json() as Promise<T>
 /** One line, 2 × 49.00 = 98.00. */
 const draft = (over: Record<string, unknown> = {}, o?: { org?: string | null }) =>
   app.post('/invoices', {
-    customerId: 'cus_1',
+    customer_id: 'cus_1',
     currency: 'EUR',
-    lines: [{ description: 'Managed Postgres', quantity: 2, unitPriceCents: 4900 }],
+    lines: [{ description: 'Managed Postgres', quantity: 2, unit_price_cents: 4900 }],
     ...over,
   }, o)
 
 const arrange = (extra: Record<string, string> = {}) =>
-  fakeOrgService({ [orgId]: 'owner', ...extra }, {}, { cus_1: CUSTOMER })
+  fakeOrgService({ [orgId]: 'owner', ...extra }, { customers: { cus_1: CUSTOMER } })
 
 beforeAll(async () => { fb = await bootTestFoldBase() }, 30_000)
 afterAll(async () => { await fb.stop() })
@@ -64,14 +64,14 @@ describe('an invoice is addressed to a customer that exists', () => {
     const res = await draft()
     expect(res.status).toBe(201)
     const { invoice } = await json<{ invoice: Invoice }>(res)
-    expect(invoice.customerId).toBe('cus_1')
+    expect(invoice.customer_id).toBe('cus_1')
     // Snapshotted, not looked up later: an invoice is a point-in-time record,
     // and renaming the customer must not rewrite a document already sent.
-    expect(invoice.customerName).toBe('Acme GmbH')
+    expect(invoice.customer_name).toBe('Acme GmbH')
   })
 
   it('a customer nobody has is 404, and nothing is written', async () => {
-    const res = await draft({ customerId: 'cus_ghost' })
+    const res = await draft({ customer_id: 'cus_ghost' })
     expect(res.status).toBe(404)
     expect((await json<{ error: string }>(res)).error).toBe('customer_not_found')
 
@@ -87,13 +87,13 @@ describe('draft → finalized → paid', () => {
     const { invoice } = await json<{ invoice: Invoice }>(await draft())
     expect(invoice.status).toBe('draft')
     expect(invoice.number).toBeNull()
-    expect(invoice.totalCents).toBe(9800)
+    expect(invoice.total_cents).toBe(9800)
 
-    const res = await app.patch(`/invoices/${invoice.shortId}`, {
-      lines: [{ description: 'Managed Postgres', quantity: 3, unitPriceCents: 4900 }],
+    const res = await app.patch(`/invoices/${invoice.short_id}`, {
+      lines: [{ description: 'Managed Postgres', quantity: 3, unit_price_cents: 4900 }],
     })
     expect(res.status).toBe(200)
-    expect((await json<{ invoice: Invoice }>(res)).invoice.totalCents).toBe(14700)
+    expect((await json<{ invoice: Invoice }>(res)).invoice.total_cents).toBe(14700)
   })
 
   it('finalizing gives it a number, and numbers run consecutively per org', async () => {
@@ -112,7 +112,7 @@ describe('draft → finalized → paid', () => {
     await app.post(`/invoices/${invoice.id}/finalize`, {})
 
     const res = await app.patch(`/invoices/${invoice.id}`, {
-      lines: [{ description: 'Something else', quantity: 1, unitPriceCents: 100 }],
+      lines: [{ description: 'Something else', quantity: 1, unit_price_cents: 100 }],
     })
     expect(res.status).toBe(409)
     expect((await json<{ error: string }>(res)).error).toBe('not_draft')
@@ -123,21 +123,21 @@ describe('draft → finalized → paid', () => {
     await app.post(`/invoices/${invoice.id}/finalize`, {})
 
     const part = await json<{ invoice: Invoice }>(
-      await app.post(`/invoices/${invoice.id}/payments`, { amountCents: 4000, method: 'bank' }),
+      await app.post(`/invoices/${invoice.id}/payments`, { amount_cents: 4000, method: 'bank' }),
     )
     expect(part.invoice.status).toBe('finalized')
-    expect(part.invoice.balanceCents).toBe(5800)
+    expect(part.invoice.balance_cents).toBe(5800)
 
     const rest = await json<{ invoice: Invoice }>(
-      await app.post(`/invoices/${invoice.id}/payments`, { amountCents: 5800 }),
+      await app.post(`/invoices/${invoice.id}/payments`, { amount_cents: 5800 }),
     )
     expect(rest.invoice.status).toBe('paid')
-    expect(rest.invoice.balanceCents).toBe(0)
+    expect(rest.invoice.balance_cents).toBe(0)
   })
 
   it('a draft cannot be paid — nothing was issued', async () => {
     const { invoice } = await json<{ invoice: Invoice }>(await draft())
-    const res = await app.post(`/invoices/${invoice.id}/payments`, { amountCents: 100 })
+    const res = await app.post(`/invoices/${invoice.id}/payments`, { amount_cents: 100 })
     expect(res.status).toBe(409)
     expect((await json<{ error: string }>(res)).error).toBe('not_finalized')
   })
@@ -145,7 +145,7 @@ describe('draft → finalized → paid', () => {
   it('a paid invoice cannot be voided', async () => {
     const { invoice } = await json<{ invoice: Invoice }>(await draft())
     await app.post(`/invoices/${invoice.id}/finalize`, {})
-    await app.post(`/invoices/${invoice.id}/payments`, { amountCents: 9800 })
+    await app.post(`/invoices/${invoice.id}/payments`, { amount_cents: 9800 })
 
     const res = await app.post(`/invoices/${invoice.id}/void`, {})
     expect(res.status).toBe(409)
@@ -167,13 +167,13 @@ describe('transactions', () => {
   it('every payment shows up in the org ledger', async () => {
     const { invoice } = await json<{ invoice: Invoice }>(await draft())
     await app.post(`/invoices/${invoice.id}/finalize`, {})
-    await app.post(`/invoices/${invoice.id}/payments`, { amountCents: 4000 })
-    await app.post(`/invoices/${invoice.id}/payments`, { amountCents: 1000 })
+    await app.post(`/invoices/${invoice.id}/payments`, { amount_cents: 4000 })
+    await app.post(`/invoices/${invoice.id}/payments`, { amount_cents: 1000 })
 
-    const { transactions } = await json<{ transactions: { amountCents: number }[] }>(
+    const { transactions } = await json<{ transactions: { amount_cents: number }[] }>(
       await app.get('/transactions'),
     )
-    expect(transactions.map((t) => t.amountCents).sort((a, b) => a - b)).toEqual([1000, 4000])
+    expect(transactions.map((t) => t.amount_cents).sort((a, b) => a - b)).toEqual([1000, 4000])
   })
 })
 
@@ -210,7 +210,7 @@ describe('one organization, one ledger', () => {
 
   it('an invoice added under a slug is found under the id', async () => {
     restoreOrg()
-    restoreOrg = fakeOrgService({ [orgId]: 'owner' }, { acme: orgId }, { cus_1: CUSTOMER })
+    restoreOrg = fakeOrgService({ [orgId]: 'owner' }, { aliases: { acme: orgId }, customers: { cus_1: CUSTOMER } })
 
     await draft({}, { org: 'acme' })
     const byId = await json<{ invoices: Invoice[] }>(await app.get('/invoices', { org: orgId }))

@@ -15,6 +15,12 @@ import { defineAggregate } from '@baseworks/foldbase'
  * absolute values in the event, so the projection is a plain upsert (no
  * accumulation). `lines` is a serialized JSON array. Timestamps are epoch millis.
  * A FINALIZED invoice is immutable: only PaymentRecorded / InvoiceVoided follow.
+ *
+ * Payload fields are snake_case (0.3.0). Events written before are camelCase
+ * (`customerId`, `totalCents`, …) and stay so in the log: foldbase reads a
+ * snake_case path from a camelCase payload when the snake_case key is absent, so
+ * the projections fold both. The `lines` JSON inside a payload is the same: old
+ * lines carry `unitPriceCents`, `amountCents`, `productId`; the service reads both.
  */
 
 export const InvoiceStatus = z.enum(['draft', 'finalized', 'paid', 'void'])
@@ -24,40 +30,40 @@ export const InvoiceEvents = defineAggregate('invoice', {
   // Draft created (with its initial lines + computed totals). Numeric fields are
   // initialised to 0 so their read-model columns are stable integers.
   InvoiceDrafted: z.object({
-    customerId: z.string().min(1),
-    customerName: z.string(), // snapshot at draft time; '' if unknown
+    customer_id: z.string().min(1),
+    customer_name: z.string(), // snapshot at draft time; '' if unknown
     currency: z.string().length(3),
-    lines: z.string(), // JSON array of { description, quantity, unitPriceCents, amountCents, productId }
-    subtotalCents: z.number().int(),
-    totalCents: z.number().int(),
-    shortId: z.string().min(1),
+    lines: z.string(), // JSON array of { description, quantity, unit_price_cents, amount_cents, product_id }
+    subtotal_cents: z.number().int(),
+    total_cents: z.number().int(),
+    short_id: z.string().min(1),
     at: z.number().int(),
   }),
   // Draft edited (customer / lines). Only valid while status = draft.
   InvoiceUpdated: z.object({
-    customerId: z.string().min(1),
-    customerName: z.string(),
+    customer_id: z.string().min(1),
+    customer_name: z.string(),
     lines: z.string(),
-    subtotalCents: z.number().int(),
-    totalCents: z.number().int(),
+    subtotal_cents: z.number().int(),
+    total_cents: z.number().int(),
     at: z.number().int(),
   }),
   // Finalize: assign the per-org number, freeze lines + totals, set issue/due.
   InvoiceFinalized: z.object({
     number: z.number().int(),
     lines: z.string(),
-    subtotalCents: z.number().int(),
-    totalCents: z.number().int(),
-    issuedAt: z.number().int(),
-    dueAt: z.number().int(), // 0 = no due date
+    subtotal_cents: z.number().int(),
+    total_cents: z.number().int(),
+    issued_at: z.number().int(),
+    due_at: z.number().int(), // 0 = no due date
     at: z.number().int(),
   }),
-  // A payment applied to a finalized invoice. `amountPaidCents` is the new running
+  // A payment applied to a finalized invoice. `amount_paid_cents` is the new running
   // total; `status` is the resulting status ('paid' when balance ≤ 0, else
   // 'finalized') — both computed by the store.
   PaymentRecorded: z.object({
-    amountCents: z.number().int(),
-    amountPaidCents: z.number().int(),
+    amount_cents: z.number().int(),
+    amount_paid_cents: z.number().int(),
     status: InvoiceStatus,
     method: z.string(),
     reference: z.string(),
@@ -81,12 +87,12 @@ export type TransactionKind = z.infer<typeof TransactionKind>
 
 export const TransactionEvents = defineAggregate('transaction', {
   TransactionRecorded: z.object({
-    invoiceId: z.string().min(1),
-    invoiceNumber: z.number().int(), // the invoice's number at the time
-    customerId: z.string(),
-    customerName: z.string(),
+    invoice_id: z.string().min(1),
+    invoice_number: z.number().int(), // the invoice's number at the time
+    customer_id: z.string(),
+    customer_name: z.string(),
     kind: TransactionKind,
-    amountCents: z.number().int(),
+    amount_cents: z.number().int(),
     currency: z.string().length(3),
     method: z.string(),
     reference: z.string(),

@@ -1,18 +1,28 @@
 import { type FoldBase, FoldBaseError } from '@baseworks/foldbase'
 import { InvoiceEvents, TransactionEvents } from '@baseworks/invoice/events'
+import type { EmitAudit } from '@baseworks/auth/principal'
 import type {
-  Invoice,
+  InvoiceDto,
   InvoiceRow,
-  InvoiceLine,
+  InvoiceLineDto,
   InvoiceLineInput,
-  Transaction,
+  TransactionDto,
   TransactionRow,
-  CreateInvoiceInput,
-  UpdateInvoiceInput,
-  FinalizeInvoiceInput,
-  RecordPaymentInput,
 } from '@baseworks/invoice'
 import { generateShortId } from '@baseworks/core'
+
+/** What a caller sends, as the routes hand it over: snake_case, the old names already renamed. */
+export interface CreateInvoiceInput { customer_id: string; currency: string; lines: InvoiceLineInput[] }
+export interface UpdateInvoiceInput { customer_id?: string; lines?: InvoiceLineInput[] }
+export interface FinalizeInvoiceInput { issued_at?: number; due_at?: number }
+export interface RecordPaymentInput { amount_cents: number; method?: string; reference?: string }
+
+/**
+ * Who caused a write, and the request it belongs to: `auditOf(c, { org_id })`
+ * from `@baseworks/auth/hono` in a route. Every store function that writes
+ * takes one; none invents an actor (workspace ADR 0004 §6).
+ */
+export type Audit = EmitAudit
 
 /**
  * The AR ledger over foldbase. This is the owning-app logic (foldbase rule 2):
@@ -44,53 +54,71 @@ function throwIfConflict(e: unknown): never {
   throw e
 }
 
-function parseLines(s: string): InvoiceLine[] {
+/**
+ * A raw event payload, or a line inside one, with its field names in snake_case. Events and `lines` written
+ * before 0.3.0 say `unitPriceCents`, `amountCents`, `productId`; newer ones say `unit_price_cents`, …
+ * History is not rewritten, so whatever reads a payload itself reads both. Where both are there, the
+ * snake_case one is the one.
+ */
+export function snake(payload: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {}
+  for (const [k, v] of Object.entries(payload)) {
+    const key = k.replace(/[A-Z]/g, (c) => `_${c.toLowerCase()}`)
+    if (key !== k && key in payload) continue
+    out[key] = v
+  }
+  return out
+}
+
+/** The lines of an invoice as stored (a JSON string), in snake_case whichever release wrote them. */
+function parseLines(s: string): InvoiceLineDto[] {
   try {
-    const arr = JSON.parse(s) as InvoiceLine[]
-    return Array.isArray(arr) ? arr : []
+    const arr = JSON.parse(s) as Array<Record<string, unknown>>
+    return Array.isArray(arr) ? (arr.map(snake) as unknown as InvoiceLineDto[]) : []
   } catch {
     return []
   }
 }
 
 /** Compute line amounts (integer cents) + subtotal/total from raw line inputs. */
-function priceLines(inputs: InvoiceLineInput[]): { lines: InvoiceLine[]; subtotalCents: number } {
+function priceLines(inputs: InvoiceLineInput[]): { lines: InvoiceLineDto[]; subtotal_cents: number } {
   if (!inputs.length) throw new StoreError(400, 'no_lines', 'An invoice needs at least one line')
-  const lines: InvoiceLine[] = inputs.map((l) => {
-    if (!Number.isInteger(l.unitPriceCents) || l.unitPriceCents < 0) {
-      throw new StoreError(400, 'bad_line', `unitPriceCents must be a non-negative integer (got ${l.unitPriceCents})`)
+  const lines: InvoiceLineDto[] = inputs.map((l) => {
+    const unit = l.unit_price_cents as number
+    if (!Number.isInteger(unit) || unit < 0) {
+      throw new StoreError(400, 'bad_line', `unit_price_cents must be a non-negative integer (got ${unit})`)
     }
     if (!(l.quantity > 0)) throw new StoreError(400, 'bad_line', 'line quantity must be > 0')
     return {
       description: l.description,
       quantity: l.quantity,
-      unitPriceCents: l.unitPriceCents,
-      amountCents: Math.round(l.quantity * l.unitPriceCents),
-      productId: l.productId ?? null,
+      unit_price_cents: unit,
+      amount_cents: Math.round(l.quantity * unit),
+      product_id: l.product_id ?? null,
     }
   })
-  const subtotalCents = lines.reduce((acc, l) => acc + l.amountCents, 0)
-  return { lines, subtotalCents }
+  const subtotal_cents = lines.reduce((acc, l) => acc + l.amount_cents, 0)
+  return { lines, subtotal_cents }
 }
 
-function toInvoice(r: InvoiceRow): Invoice {
+function toInvoice(r: InvoiceRow): InvoiceDto {
   return {
     id: r.id,
-    shortId: r.short_id,
+    short_id: r.short_id,
     number: r.number > 0 ? r.number : null,
     status: r.status,
-    customerId: r.customer_id,
-    customerName: r.customer_name === '' ? null : r.customer_name,
+    customer_id: r.customer_id,
+    customer_name: r.customer_name === '' ? null : r.customer_name,
     currency: r.currency,
     lines: parseLines(r.lines),
-    subtotalCents: r.subtotal_cents,
-    totalCents: r.total_cents,
-    amountPaidCents: r.amount_paid_cents,
-    balanceCents: r.total_cents - r.amount_paid_cents,
-    issuedAt: r.issued_at > 0 ? r.issued_at : null,
-    dueAt: r.due_at > 0 ? r.due_at : null,
-    createdAt: r.created_at,
-    updatedAt: r.updated_at,
+    subtotal_cents: r.subtotal_cents,
+    total_cents: r.total_cents,
+    amount_paid_cents: r.amount_paid_cents,
+    balance_cents: r.total_cents - r.amount_paid_cents,
+    issued_at: r.issued_at > 0 ? r.issued_at : null,
+    due_at: r.due_at > 0 ? r.due_at : null,
+    created_at: r.created_at,
+    updated_at: r.updated_at,
   }
 }
 
@@ -122,7 +150,7 @@ export function createStore(fb: FoldBase) {
     return row
   }
 
-  async function listInvoices(orgId: string, opts: { limit?: number; offset?: number; status?: string } = {}): Promise<Invoice[]> {
+  async function listInvoices(orgId: string, opts: { limit?: number; offset?: number; status?: string } = {}): Promise<InvoiceDto[]> {
     const { q } = scoped(orgId)
     const where = opts.status ? { status: { eq: opts.status } } : undefined
     const res = await q.query<InvoiceRow>('invoices', {
@@ -134,43 +162,43 @@ export function createStore(fb: FoldBase) {
     return res.rows.map(toInvoice)
   }
 
-  async function getInvoice(orgId: string, ref: string): Promise<Invoice | null> {
+  async function getInvoice(orgId: string, ref: string): Promise<InvoiceDto | null> {
     const row = await rowByRef(orgId, ref)
     return row ? toInvoice(row) : null
   }
 
-  async function createInvoice(orgId: string, input: CreateInvoiceInput & { customerName: string }, actor: string): Promise<Invoice> {
+  async function createInvoice(orgId: string, input: CreateInvoiceInput & { customer_name: string }, audit: Audit): Promise<InvoiceDto> {
     const { invoices } = scoped(orgId)
-    const { lines, subtotalCents } = priceLines(input.lines)
+    const { lines, subtotal_cents } = priceLines(input.lines)
     const id = InvoiceEvents.newId()
     const now = Date.now()
     await invoices.emit(id, 0, 'InvoiceDrafted', {
-      customerId: input.customerId,
-      customerName: input.customerName,
+      customer_id: input.customer_id,
+      customer_name: input.customer_name,
       currency: input.currency,
       lines: JSON.stringify(lines),
-      subtotalCents,
-      totalCents: subtotalCents, // no tax in v1
-      shortId: generateShortId(),
+      subtotal_cents,
+      total_cents: subtotal_cents, // no tax in v1
+      short_id: generateShortId(),
       at: now,
-    }, { actor })
+    }, audit)
     return (await getInvoice(orgId, id))!
   }
 
-  async function updateInvoice(orgId: string, ref: string, patch: UpdateInvoiceInput & { customerName?: string }, actor: string): Promise<Invoice> {
+  async function updateInvoice(orgId: string, ref: string, patch: UpdateInvoiceInput & { customer_name?: string }, audit: Audit): Promise<InvoiceDto> {
     const row = await requireRow(orgId, ref)
     const { invoices, version } = scoped(orgId)
     const expected = await version(row.id) // OCC base — captured before deciding
     if (row.status !== 'draft') throw new StoreError(409, 'not_draft', `Only draft invoices can be edited (this one is ${row.status})`)
-    const priced = patch.lines ? priceLines(patch.lines) : { lines: parseLines(row.lines), subtotalCents: row.subtotal_cents }
+    const priced = patch.lines ? priceLines(patch.lines) : { lines: parseLines(row.lines), subtotal_cents: row.subtotal_cents }
     await invoices.emit(row.id, expected, 'InvoiceUpdated', {
-      customerId: patch.customerId ?? row.customer_id,
-      customerName: patch.customerName ?? row.customer_name,
+      customer_id: patch.customer_id ?? row.customer_id,
+      customer_name: patch.customer_name ?? row.customer_name,
       lines: JSON.stringify(priced.lines),
-      subtotalCents: priced.subtotalCents,
-      totalCents: priced.subtotalCents,
+      subtotal_cents: priced.subtotal_cents,
+      total_cents: priced.subtotal_cents,
       at: Date.now(),
-    }, { actor }).catch(throwIfConflict)
+    }, audit).catch(throwIfConflict)
     return (await getInvoice(orgId, row.id))!
   }
 
@@ -180,7 +208,7 @@ export function createStore(fb: FoldBase) {
     return (res.rows[0]?.number ?? 0) + 1
   }
 
-  async function finalizeInvoice(orgId: string, ref: string, input: FinalizeInvoiceInput, actor: string): Promise<Invoice> {
+  async function finalizeInvoice(orgId: string, ref: string, input: FinalizeInvoiceInput, audit: Audit): Promise<InvoiceDto> {
     const row = await requireRow(orgId, ref)
     const { invoices, version } = scoped(orgId)
     const expected = await version(row.id) // OCC base — captured before deciding
@@ -191,17 +219,17 @@ export function createStore(fb: FoldBase) {
     const number = await nextNumber(orgId)
     await invoices.emit(row.id, expected, 'InvoiceFinalized', {
       number,
-      lines: row.lines, // snapshot as-is
-      subtotalCents: row.subtotal_cents,
-      totalCents: row.total_cents,
-      issuedAt: input.issuedAt ?? now,
-      dueAt: input.dueAt ?? 0,
+      lines: JSON.stringify(lines), // the snapshot, in snake_case whichever release wrote the draft
+      subtotal_cents: row.subtotal_cents,
+      total_cents: row.total_cents,
+      issued_at: input.issued_at ?? now,
+      due_at: input.due_at ?? 0,
       at: now,
-    }, { actor }).catch(throwIfConflict)
+    }, audit).catch(throwIfConflict)
     return (await getInvoice(orgId, row.id))!
   }
 
-  async function recordPayment(orgId: string, ref: string, input: RecordPaymentInput, actor: string): Promise<Invoice> {
+  async function recordPayment(orgId: string, ref: string, input: RecordPaymentInput, audit: Audit): Promise<InvoiceDto> {
     const row = await requireRow(orgId, ref)
     const { invoices, transactions, version, q } = scoped(orgId)
     // Idempotency: a payment already recorded under this reference is a no-op, so a
@@ -214,63 +242,63 @@ export function createStore(fb: FoldBase) {
     const expected = await version(row.id) // OCC base — captured before deciding
     if (row.status === 'draft') throw new StoreError(409, 'not_finalized', 'Finalize the invoice before recording a payment')
     if (row.status === 'void') throw new StoreError(409, 'voided', 'Cannot pay a voided invoice')
-    if (!Number.isInteger(input.amountCents) || input.amountCents <= 0) {
-      throw new StoreError(400, 'bad_amount', 'amountCents must be a positive integer')
+    if (!Number.isInteger(input.amount_cents) || input.amount_cents <= 0) {
+      throw new StoreError(400, 'bad_amount', 'amount_cents must be a positive integer')
     }
-    const balanceCents = row.total_cents - row.amount_paid_cents
-    if (balanceCents <= 0) throw new StoreError(409, 'already_paid', 'Invoice is already fully paid')
-    if (input.amountCents > balanceCents) {
-      throw new StoreError(409, 'overpayment', `Payment exceeds the remaining balance (${balanceCents} cents)`)
+    const balance_cents = row.total_cents - row.amount_paid_cents
+    if (balance_cents <= 0) throw new StoreError(409, 'already_paid', 'Invoice is already fully paid')
+    if (input.amount_cents > balance_cents) {
+      throw new StoreError(409, 'overpayment', `Payment exceeds the remaining balance (${balance_cents} cents)`)
     }
-    const amountPaidCents = row.amount_paid_cents + input.amountCents
-    const status = amountPaidCents >= row.total_cents ? 'paid' : 'finalized'
+    const amount_paid_cents = row.amount_paid_cents + input.amount_cents
+    const status = amount_paid_cents >= row.total_cents ? 'paid' : 'finalized'
     const now = Date.now()
     // 1) Update the invoice's cached balance/status (fast reads). OCC at `expected`:
     //    a concurrent payment that committed first advances the head → this 409s.
     await invoices.emit(row.id, expected, 'PaymentRecorded', {
-      amountCents: input.amountCents,
-      amountPaidCents,
+      amount_cents: input.amount_cents,
+      amount_paid_cents,
       status,
       method: input.method ?? '',
       reference: input.reference ?? '',
       at: now,
-    }, { actor }).catch(throwIfConflict)
+    }, audit).catch(throwIfConflict)
     // 2) Record the movement in the transaction ledger (its own stream/row).
     const txnId = TransactionEvents.newId()
     await transactions.emit(txnId, 0, 'TransactionRecorded', {
-      invoiceId: row.id,
-      invoiceNumber: row.number,
-      customerId: row.customer_id,
-      customerName: row.customer_name,
+      invoice_id: row.id,
+      invoice_number: row.number,
+      customer_id: row.customer_id,
+      customer_name: row.customer_name,
       kind: 'payment',
-      amountCents: input.amountCents,
+      amount_cents: input.amount_cents,
       currency: row.currency,
       method: input.method ?? '',
       reference: input.reference ?? '',
       at: now,
-    }, { actor })
+    }, audit)
     return (await getInvoice(orgId, row.id))!
   }
 
-  function toTransaction(r: TransactionRow): Transaction {
+  function toTransaction(r: TransactionRow): TransactionDto {
     return {
       id: r.id,
-      invoiceId: r.invoice_id,
-      invoiceNumber: r.invoice_number,
-      customerId: r.customer_id,
-      customerName: r.customer_name === '' ? null : r.customer_name,
+      invoice_id: r.invoice_id,
+      invoice_number: r.invoice_number,
+      customer_id: r.customer_id,
+      customer_name: r.customer_name === '' ? null : r.customer_name,
       kind: r.kind,
-      amountCents: r.amount_cents,
+      amount_cents: r.amount_cents,
       currency: r.currency,
       method: r.method === '' ? null : r.method,
       reference: r.reference === '' ? null : r.reference,
-      createdAt: r.created_at,
+      created_at: r.created_at,
     }
   }
 
-  async function listTransactions(orgId: string, opts: { invoiceId?: string; limit?: number; offset?: number } = {}): Promise<Transaction[]> {
+  async function listTransactions(orgId: string, opts: { invoice_id?: string; limit?: number; offset?: number } = {}): Promise<TransactionDto[]> {
     const { q } = scoped(orgId)
-    const where = opts.invoiceId ? { invoice_id: { eq: opts.invoiceId } } : undefined
+    const where = opts.invoice_id ? { invoice_id: { eq: opts.invoice_id } } : undefined
     const res = await q.query<TransactionRow>('transactions', {
       ...(where ? { where } : {}),
       sort: ['-created_at'],
@@ -280,7 +308,7 @@ export function createStore(fb: FoldBase) {
     return res.rows.map(toTransaction)
   }
 
-  async function voidInvoice(orgId: string, ref: string, reason: string, actor: string): Promise<Invoice> {
+  async function voidInvoice(orgId: string, ref: string, reason: string, audit: Audit): Promise<InvoiceDto> {
     const row = await requireRow(orgId, ref)
     const { invoices, version } = scoped(orgId)
     const expected = await version(row.id) // OCC base — captured before deciding
@@ -290,7 +318,7 @@ export function createStore(fb: FoldBase) {
     // reversing entry (use a credit note / refund instead, when that lands).
     if (row.status === 'paid') throw new StoreError(409, 'already_paid', 'Cannot void a paid invoice')
     if (row.amount_paid_cents > 0) throw new StoreError(409, 'has_payments', 'Cannot void an invoice with recorded payments')
-    await invoices.emit(row.id, expected, 'InvoiceVoided', { reason, at: Date.now() }, { actor }).catch(throwIfConflict)
+    await invoices.emit(row.id, expected, 'InvoiceVoided', { reason, at: Date.now() }, audit).catch(throwIfConflict)
     return (await getInvoice(orgId, row.id))!
   }
 

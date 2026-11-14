@@ -1,3 +1,4 @@
+import { newNamesOnFinalize, newNamesOnLines, newNamesOnPayment, oldNamesOnInvoice, oldNamesOnTransaction } from './compat.js'
 import type {
   Invoice,
   Transaction,
@@ -10,10 +11,16 @@ import type {
 export type {
   Invoice,
   InvoiceRow,
+  InvoiceDto,
   InvoiceLine,
+  InvoiceLineDto,
+  InvoiceDeprecated,
+  InvoiceLineDeprecated,
+  TransactionDeprecated,
   InvoiceLineInput,
   InvoiceStatus,
   Transaction,
+  TransactionDto,
   TransactionRow,
   CreateInvoiceInput,
   UpdateInvoiceInput,
@@ -23,10 +30,14 @@ export type {
 
 export interface InvoiceClientOptions {
   /** Base URL of invoice-service (resolved by the SDK, e.g. INVOICE_SERVICE_URL). */
-  baseUrl: string
-  /** Bearer token — the caller's identity JWT. */
+  base_url?: string
+  /** Bearer token — the caller's token (a service forwards its request's `realm_token`). */
   token?: string
   /** Active org id — sent as X-Org-Id (invoices are org-scoped, tenant = org). */
+  org_id?: string
+  /** @deprecated Read `base_url`. Accepted until the last caller has moved. */
+  baseUrl?: string
+  /** @deprecated Read `org_id`. Accepted until the last caller has moved. */
   orgId?: string
   /** Injectable fetch (tests / non-global environments). */
   fetch?: typeof fetch
@@ -64,27 +75,30 @@ export interface HttpClient {
  * the client says what the service serves and `baseUrl` says where it is.
  */
 export class InvoiceClient {
-  private readonly baseUrl: string
+  private readonly root: string
   private readonly fetchImpl: typeof fetch
   constructor(private readonly opts: InvoiceClientOptions) {
-    this.baseUrl = opts.baseUrl.replace(/\/$/, '')
+    const base = opts.base_url ?? opts.baseUrl // deprecated spelling, read until the last caller has moved
+    if (!base) throw new Error('InvoiceClient needs base_url')
+    this.root = base.replace(/\/$/, '')
     this.fetchImpl = opts.fetch ?? globalThis.fetch
   }
 
   withOrg(orgId: string): InvoiceClient {
-    return new InvoiceClient({ ...this.opts, orgId })
+    return new InvoiceClient({ ...this.opts, org_id: orgId, orgId }) // orgId: deprecated spelling, kept in step
   }
 
   private headers(json: boolean, extra: Record<string, string> = {}): Record<string, string> {
     const h: Record<string, string> = {}
     if (json) h['Content-Type'] = 'application/json'
     if (this.opts.token) h['Authorization'] = `Bearer ${this.opts.token}`
-    if (this.opts.orgId) h['X-Org-Id'] = this.opts.orgId
+    const org = this.opts.org_id ?? this.opts.orgId // deprecated spelling, read until the last caller has moved
+    if (org) h['X-Org-Id'] = org
     return { ...h, ...extra }
   }
 
   async api<T>(method: string, path: string, body?: unknown, extra: Record<string, string> = {}): Promise<T> {
-    const res = await this.fetchImpl(`${this.baseUrl}${path}`, {
+    const res = await this.fetchImpl(`${this.root}${path}`, {
       method,
       headers: this.headers(body !== undefined, extra),
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
@@ -121,31 +135,31 @@ export class InvoiceClient {
     if (opts.status) q.set('status', opts.status)
     const qs = q.toString()
     const { invoices } = await this.api<{ invoices: Invoice[] }>('GET', `/invoices${qs ? `?${qs}` : ''}`)
-    return invoices
+    return invoices.map(oldNamesOnInvoice)
   }
   async get(ref: string): Promise<Invoice> {
     const { invoice } = await this.api<{ invoice: Invoice }>('GET', `/invoices/${ref}`)
-    return invoice
+    return oldNamesOnInvoice(invoice)
   }
   async create(input: CreateInvoiceInput): Promise<Invoice> {
-    const { invoice } = await this.api<{ invoice: Invoice }>('POST', '/invoices', input)
-    return invoice
+    const { invoice } = await this.api<{ invoice: Invoice }>('POST', '/invoices', newNamesOnLines(input))
+    return oldNamesOnInvoice(invoice)
   }
   async update(ref: string, input: UpdateInvoiceInput): Promise<Invoice> {
-    const { invoice } = await this.api<{ invoice: Invoice }>('PATCH', `/invoices/${ref}`, input)
-    return invoice
+    const { invoice } = await this.api<{ invoice: Invoice }>('PATCH', `/invoices/${ref}`, newNamesOnLines(input))
+    return oldNamesOnInvoice(invoice)
   }
   async finalize(ref: string, input: FinalizeInvoiceInput = {}): Promise<Invoice> {
-    const { invoice } = await this.api<{ invoice: Invoice }>('POST', `/invoices/${ref}/finalize`, input)
-    return invoice
+    const { invoice } = await this.api<{ invoice: Invoice }>('POST', `/invoices/${ref}/finalize`, newNamesOnFinalize(input))
+    return oldNamesOnInvoice(invoice)
   }
   async recordPayment(ref: string, input: RecordPaymentInput): Promise<Invoice> {
-    const { invoice } = await this.api<{ invoice: Invoice }>('POST', `/invoices/${ref}/payments`, input)
-    return invoice
+    const { invoice } = await this.api<{ invoice: Invoice }>('POST', `/invoices/${ref}/payments`, newNamesOnPayment(input))
+    return oldNamesOnInvoice(invoice)
   }
   async void(ref: string, reason?: string): Promise<Invoice> {
     const { invoice } = await this.api<{ invoice: Invoice }>('POST', `/invoices/${ref}/void`, { reason: reason ?? '' })
-    return invoice
+    return oldNamesOnInvoice(invoice)
   }
 
   // ── transactions (the payment ledger) ───────────────────────────────────────
@@ -157,13 +171,13 @@ export class InvoiceClient {
     if (opts.offset !== undefined) q.set('offset', String(opts.offset))
     const qs = q.toString()
     const { transactions } = await this.api<{ transactions: Transaction[] }>('GET', `/transactions${qs ? `?${qs}` : ''}`)
-    return transactions
+    return transactions.map(oldNamesOnTransaction)
   }
 
   /** Transactions recorded against one invoice. */
   async invoiceTransactions(ref: string): Promise<Transaction[]> {
     const { transactions } = await this.api<{ transactions: Transaction[] }>('GET', `/invoices/${ref}/payments`)
-    return transactions
+    return transactions.map(oldNamesOnTransaction)
   }
 }
 

@@ -10,24 +10,24 @@ afterAll(() => server.close())
 
 const DRAFT = {
   id: '019f6a3e-1111-7c71-beff-496d1be3fd1f',
-  shortId: 'inv9x2',
+  short_id: 'inv9x2',
   number: null,
   status: 'draft',
-  customerId: 'cst1',
-  customerName: 'Acme Co',
+  customer_id: 'cst1',
+  customer_name: 'Acme Co',
   currency: 'USD',
-  lines: [{ description: 'Consulting', quantity: 10, unitPriceCents: 15000, amountCents: 150000, productId: null }],
-  subtotalCents: 150000,
-  totalCents: 150000,
-  amountPaidCents: 0,
-  balanceCents: 150000,
-  issuedAt: null,
-  dueAt: null,
-  createdAt: 1784200000000,
+  lines: [{ description: 'Consulting', quantity: 10, unit_price_cents: 15000, amount_cents: 150000, product_id: null }],
+  subtotal_cents: 150000,
+  total_cents: 150000,
+  amount_paid_cents: 0,
+  balance_cents: 150000,
+  issued_at: null,
+  due_at: null,
+  created_at: 1784200000000,
   updatedAt: 1784200000000,
 }
-const FINAL = { ...DRAFT, number: 1, status: 'finalized', issuedAt: 1784200000000 }
-const PAID = { ...FINAL, status: 'paid', amountPaidCents: 150000, balanceCents: 0 }
+const FINAL = { ...DRAFT, number: 1, status: 'finalized', issued_at: 1784200000000 }
+const PAID = { ...FINAL, status: 'paid', amount_paid_cents: 150000, balance_cents: 0 }
 
 describe('dtab invoices (list)', () => {
   it('columns incl. NO/STATUS/TOTAL/BALANCE, draft NO shows —', async () => {
@@ -65,9 +65,9 @@ describe('dtab invoices create', () => {
     const r = await run(['invoices', 'create', '--customer', 'cst1', '--currency', 'USD', '--line', 'Consulting|10|150.00'])
     expect(r.exitCode).toBe(0)
     const body = cap.body as Record<string, unknown>
-    expect(body.customerId).toBe('cst1')
+    expect(body.customer_id).toBe('cst1')
     expect(body.currency).toBe('USD')
-    expect(body.lines).toEqual([{ description: 'Consulting', quantity: 10, unitPriceCents: 15000 }])
+    expect(body.lines).toEqual([{ description: 'Consulting', quantity: 10, unit_price_cents: 15000 }])
   })
 
   it('rejects malformed --line', async () => {
@@ -103,7 +103,7 @@ describe('dtab invoices get / finalize / pay / void', () => {
     const r = await run(['invoices', 'pay', 'inv9x2', '--amount', '1500.00', '--method', 'bank'])
     expect(r.exitCode).toBe(0)
     const body = cap.body as Record<string, unknown>
-    expect(body.amountCents).toBe(150000)
+    expect(body.amount_cents).toBe(150000)
     expect(body.method).toBe('bank')
     expect(r.stdout).toContain('paid')
   })

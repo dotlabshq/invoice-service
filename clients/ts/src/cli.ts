@@ -23,16 +23,16 @@ export interface InvoiceCliDeps {
 
 type InvoiceRow = {
   id: string
-  shortId: string
+  short_id: string
   number: number | null
   status: string
-  customerName: string | null
-  customerId: string
+  customer_name: string | null
+  customer_id: string
   currency: string
-  totalCents: number
-  amountPaidCents: number
-  balanceCents: number
-  createdAt?: number
+  total_cents: number
+  amount_paid_cents: number
+  balance_cents: number
+  created_at?: number
 }
 
 const die = (e: unknown): never => fatal(e instanceof Error ? e.message : String(e))
@@ -52,14 +52,14 @@ function toCents(amount: string, flag = '--amount'): number {
 }
 
 /** `"<description>|<qty>|<unitPrice>"` → a line input. */
-function parseLine(spec: string): { description: string; quantity: number; unitPriceCents: number } {
+function parseLine(spec: string): { description: string; quantity: number; unit_price_cents: number } {
   const parts = spec.split('|')
   if (parts.length !== 3) fatal(`--line expects "description|qty|unitPrice", got '${spec}'`)
   const description = parts[0]!.trim()
   const quantity = Number(parts[1])
   if (!description) fatal(`--line description is empty in '${spec}'`)
   if (!Number.isFinite(quantity) || quantity <= 0) fatal(`--line qty must be > 0 in '${spec}'`)
-  return { description, quantity, unitPriceCents: toCents(parts[2]!.trim(), '--line unitPrice') }
+  return { description, quantity, unit_price_cents: toCents(parts[2]!.trim(), '--line unitPrice') }
 }
 
 const NUMBER_COL = (v: unknown): string => (v ? `#${v}` : '—')
@@ -73,13 +73,13 @@ export function buildInvoiceCommand(deps: InvoiceCliDeps): Command {
     const res = await http.get<{ invoices: InvoiceRow[] }>(`/invoices${q}`).catch(die)
     printOutput(res.invoices, opts.output, (wide) => {
       table(res.invoices, [
-        { key: 'shortId', label: 'ID' },
+        { key: 'short_id', label: 'ID' },
         { key: 'number', label: 'NO', fmt: NUMBER_COL },
         { key: 'status', label: 'STATUS' },
-        { key: 'customerName', label: 'CUSTOMER', fmt: (v, r) => (v as string) ?? (r as InvoiceRow).customerId },
-        { key: 'totalCents', label: 'TOTAL', fmt: (v, r) => fmtMoney(v as number, (r as InvoiceRow).currency) },
-        { key: 'balanceCents', label: 'BALANCE', fmt: (v, r) => fmtMoney(v as number, (r as InvoiceRow).currency) },
-        { key: 'createdAt', label: 'CREATED', wide: true, fmt: (v) => fmtDate(v as number) },
+        { key: 'customer_name', label: 'CUSTOMER', fmt: (v, r) => (v as string) ?? (r as InvoiceRow).customer_id },
+        { key: 'total_cents', label: 'TOTAL', fmt: (v, r) => fmtMoney(v as number, (r as InvoiceRow).currency) },
+        { key: 'balance_cents', label: 'BALANCE', fmt: (v, r) => fmtMoney(v as number, (r as InvoiceRow).currency) },
+        { key: 'created_at', label: 'CREATED', wide: true, fmt: (v) => fmtDate(v as number) },
         { key: 'id', label: 'FULL ID', wide: true },
       ] as ColDef<InvoiceRow>[], { wide, emptyHint: `No invoices yet.  Run: ${cli} invoices create --customer <ref> --currency USD --line "<desc>|<qty>|<price>"` })
       summary(`${res.invoices.length} invoice${res.invoices.length !== 1 ? 's' : ''}`)
@@ -117,12 +117,12 @@ export function buildInvoiceCommand(deps: InvoiceCliDeps): Command {
       .action(async (opts: { customer: string; currency: string; line: string[] }) => {
         const lines = opts.line.map(parseLine)
         const res = await http.post<{ invoice: InvoiceRow }>('/invoices', {
-          customerId: opts.customer,
+          customer_id: opts.customer,
           currency: opts.currency,
           lines,
         }).catch(die)
-        success(`Draft invoice created for ${res.invoice.customerName ?? res.invoice.customerId}`)
-        kv([['id', res.invoice.shortId], ['status', res.invoice.status], ['total', fmtMoney(res.invoice.totalCents, res.invoice.currency)]])
+        success(`Draft invoice created for ${res.invoice.customer_name ?? res.invoice.customer_id}`)
+        kv([['id', res.invoice.short_id], ['status', res.invoice.status], ['total', fmtMoney(res.invoice.total_cents, res.invoice.currency)]])
       }),
   )
 
@@ -136,28 +136,28 @@ export function buildInvoiceCommand(deps: InvoiceCliDeps): Command {
         const cur = String(inv['currency'])
         printOutput(inv, opts.output, () => {
           kv([
-            ['id', String(inv['shortId'])],
+            ['id', String(inv['short_id'])],
             ['number', inv['number'] ? `#${inv['number']}` : '— (draft)'],
             ['status', String(inv['status'])],
-            ['customer', String(inv['customerName'] ?? inv['customerId'])],
-            ['issued', inv['issuedAt'] ? fmtDate(inv['issuedAt'] as number) : '—'],
-            ['due', inv['dueAt'] ? fmtDate(inv['dueAt'] as number) : '—'],
+            ['customer', String(inv['customer_name'] ?? inv['customer_id'])],
+            ['issued', inv['issued_at'] ? fmtDate(inv['issued_at'] as number) : '—'],
+            ['due', inv['due_at'] ? fmtDate(inv['due_at'] as number) : '—'],
           ])
-          const lines = (inv['lines'] as Array<{ description: string; quantity: number; unitPriceCents: number; amountCents: number }>) ?? []
+          const lines = (inv['lines'] as Array<{ description: string; quantity: number; unit_price_cents: number; amount_cents: number }>) ?? []
           if (lines.length) {
             console.log(`  ${clr.dim}── lines ──${clr.reset}`)
             table(lines, [
               { key: 'description', label: 'DESCRIPTION' },
               { key: 'quantity', label: 'QTY' },
-              { key: 'unitPriceCents', label: 'UNIT', fmt: (v) => fmtMoney(v as number, cur) },
-              { key: 'amountCents', label: 'AMOUNT', fmt: (v) => fmtMoney(v as number, cur) },
+              { key: 'unit_price_cents', label: 'UNIT', fmt: (v) => fmtMoney(v as number, cur) },
+              { key: 'amount_cents', label: 'AMOUNT', fmt: (v) => fmtMoney(v as number, cur) },
             ] as ColDef<(typeof lines)[number]>[])
           }
           kv([
-            ['subtotal', fmtMoney(inv['subtotalCents'] as number, cur)],
-            ['total', fmtMoney(inv['totalCents'] as number, cur)],
-            ['paid', fmtMoney(inv['amountPaidCents'] as number, cur)],
-            ['balance', fmtMoney(inv['balanceCents'] as number, cur)],
+            ['subtotal', fmtMoney(inv['subtotal_cents'] as number, cur)],
+            ['total', fmtMoney(inv['total_cents'] as number, cur)],
+            ['paid', fmtMoney(inv['amount_paid_cents'] as number, cur)],
+            ['balance', fmtMoney(inv['balance_cents'] as number, cur)],
             ['full_id', String(inv['id'])],
           ])
         }, 'id')
@@ -171,12 +171,12 @@ export function buildInvoiceCommand(deps: InvoiceCliDeps): Command {
       .option('--line <spec...>', 'Replace lines: "description|qty|unitPrice" (repeatable)')
       .action(async (ref: string, opts: { customer?: string; line?: string[] }) => {
         const body: Record<string, unknown> = {}
-        if (opts.customer !== undefined) body['customerId'] = opts.customer
+        if (opts.customer !== undefined) body['customer_id'] = opts.customer
         if (opts.line !== undefined) body['lines'] = opts.line.map(parseLine)
         if (!Object.keys(body).length) fatal('Provide --customer and/or --line')
         const res = await http.patch<{ invoice: InvoiceRow }>(`/invoices/${ref}`, body).catch(die)
         success('Draft updated.')
-        kv([['id', res.invoice.shortId], ['total', fmtMoney(res.invoice.totalCents, res.invoice.currency)]])
+        kv([['id', res.invoice.short_id], ['total', fmtMoney(res.invoice.total_cents, res.invoice.currency)]])
       }),
   )
 
@@ -189,11 +189,11 @@ export function buildInvoiceCommand(deps: InvoiceCliDeps): Command {
         if (opts.due) {
           const ms = Date.parse(opts.due)
           if (Number.isNaN(ms)) fatal(`--due is not a valid date: '${opts.due}'`)
-          body['dueAt'] = ms
+          body['due_at'] = ms
         }
         const res = await http.post<{ invoice: InvoiceRow }>(`/invoices/${ref}/finalize`, body).catch(die)
         success(`Invoice finalized: #${res.invoice.number}`)
-        kv([['id', res.invoice.shortId], ['number', `#${res.invoice.number}`], ['total', fmtMoney(res.invoice.totalCents, res.invoice.currency)], ['balance', fmtMoney(res.invoice.balanceCents, res.invoice.currency)]])
+        kv([['id', res.invoice.short_id], ['number', `#${res.invoice.number}`], ['total', fmtMoney(res.invoice.total_cents, res.invoice.currency)], ['balance', fmtMoney(res.invoice.balance_cents, res.invoice.currency)]])
       }),
   )
 
@@ -205,12 +205,12 @@ export function buildInvoiceCommand(deps: InvoiceCliDeps): Command {
       .option('--ref <reference>', 'External payment reference')
       .action(async (ref: string, opts: { amount: string; method?: string; ref?: string }) => {
         const res = await http.post<{ invoice: InvoiceRow }>(`/invoices/${ref}/payments`, {
-          amountCents: toCents(opts.amount),
+          amount_cents: toCents(opts.amount),
           ...(opts.method ? { method: opts.method } : {}),
           ...(opts.ref ? { reference: opts.ref } : {}),
         }).catch(die)
         success(`Payment recorded. Invoice is now ${res.invoice.status}.`)
-        kv([['id', res.invoice.shortId], ['paid', fmtMoney(res.invoice.amountPaidCents, res.invoice.currency)], ['balance', fmtMoney(res.invoice.balanceCents, res.invoice.currency)]])
+        kv([['id', res.invoice.short_id], ['paid', fmtMoney(res.invoice.amount_paid_cents, res.invoice.currency)], ['balance', fmtMoney(res.invoice.balance_cents, res.invoice.currency)]])
       }),
   )
 
@@ -220,13 +220,13 @@ export function buildInvoiceCommand(deps: InvoiceCliDeps): Command {
       .option('--reason <reason>', 'Reason')
       .action(async (ref: string, opts: { reason?: string }) => {
         const res = await http.post<{ invoice: InvoiceRow }>(`/invoices/${ref}/void`, { reason: opts.reason ?? '' }).catch(die)
-        success(`Invoice voided: ${res.invoice.shortId}`)
+        success(`Invoice voided: ${res.invoice.short_id}`)
       }),
   )
 
   type TxnRow = {
-    id: string; invoiceNumber: number; customerName: string | null; customerId: string
-    kind: string; amountCents: number; currency: string; method: string | null; reference: string | null; createdAt?: number
+    id: string; invoice_number: number; customer_name: string | null; customer_id: string
+    kind: string; amount_cents: number; currency: string; method: string | null; reference: string | null; created_at?: number
   }
   cmd.addCommand(
     new Command('payments').alias('transactions').argument('[ref]', 'invoice id/short_id (omit for all org transactions)')
@@ -237,11 +237,11 @@ export function buildInvoiceCommand(deps: InvoiceCliDeps): Command {
         const res = await http.get<{ transactions: TxnRow[] }>(path).catch(die)
         printOutput(res.transactions, opts.output, (wide) => {
           table(res.transactions, [
-            { key: 'createdAt', label: 'DATE', fmt: (v) => fmtDate(v as number) },
-            { key: 'invoiceNumber', label: 'INVOICE', fmt: (v) => (v ? `#${v}` : '—') },
-            { key: 'customerName', label: 'CUSTOMER', fmt: (v, r) => (v as string) ?? (r as TxnRow).customerId },
+            { key: 'created_at', label: 'DATE', fmt: (v) => fmtDate(v as number) },
+            { key: 'invoice_number', label: 'INVOICE', fmt: (v) => (v ? `#${v}` : '—') },
+            { key: 'customer_name', label: 'CUSTOMER', fmt: (v, r) => (v as string) ?? (r as TxnRow).customer_id },
             { key: 'kind', label: 'KIND' },
-            { key: 'amountCents', label: 'AMOUNT', fmt: (v, r) => fmtMoney(v as number, (r as TxnRow).currency) },
+            { key: 'amount_cents', label: 'AMOUNT', fmt: (v, r) => fmtMoney(v as number, (r as TxnRow).currency) },
             { key: 'method', label: 'METHOD', fmt: (v) => (v as string) ?? '' },
             { key: 'reference', label: 'REF', wide: true, fmt: (v) => (v as string) ?? '' },
             { key: 'id', label: 'TXN ID', wide: true },
