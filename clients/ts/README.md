@@ -10,35 +10,38 @@ pnpm add @baseworks/invoice
 
 ## Client
 
-Invoices are **org-scoped** (`X-Org-Id` + identity token). **Money is integer
+Invoices are **org-scoped** (`X-Org-Id` + token). **Money is integer
 cents** throughout. Status machine: `draft → finalized → paid | void`. A finalized
 invoice is immutable (only payments / void follow).
+
+Every field is **snake_case** (since 0.3.0, as the service speaks): options `base_url`, `org_id`; inputs and answers
+`customer_id`, `unit_price_cents`, `total_cents`, `short_id`, …
 
 ```ts
 import { createInvoiceClient } from '@baseworks/invoice'
 
 const invoices = createInvoiceClient({
-  baseUrl: process.env.INVOICE_SERVICE_URL!,
-  token:   identityJwt,
-  orgId:   activeOrgId,
+  base_url: process.env.INVOICE_SERVICE_URL!,
+  token:    realmToken,   // a service forwards its request's `c.get('realm_token')`, never the raw Authorization header
+  org_id:   activeOrgId,
 })
 
-// 1. draft — customerId is a customers-service ref (validated + name snapshotted)
+// 1. draft — customer_id is a customers-service ref (validated + name snapshotted)
 const draft = await invoices.create({
-  customerId: 'acct-42',
+  customer_id: 'acct-42',
   currency: 'USD',
   lines: [
-    { description: 'Consulting', quantity: 10, unitPriceCents: 15000 }, // $150.00 × 10
-    { description: 'Setup',      quantity: 1,  unitPriceCents: 50000 },
+    { description: 'Consulting', quantity: 10, unit_price_cents: 15000 }, // $150.00 × 10
+    { description: 'Setup',      quantity: 1,  unit_price_cents: 50000 },
   ],
 })
 
 // 2. finalize — assigns a per-org number, freezes lines + totals
-const final = await invoices.finalize(draft.id, { dueAt: Date.parse('2026-08-01') })
+const final = await invoices.finalize(draft.id, { due_at: Date.parse('2026-08-01') })
 
 // 3. record payments — balance can't go below zero (overpayment is rejected)
-await invoices.recordPayment(final.id, { amountCents: 100000, method: 'bank', reference: 'TXN-1' })
-await invoices.recordPayment(final.id, { amountCents: 100000 }) // → status 'paid'
+await invoices.recordPayment(final.id, { amount_cents: 100000, method: 'bank', reference: 'TXN-1' })
+await invoices.recordPayment(final.id, { amount_cents: 100000 }) // → status 'paid'
 
 // 4. the ledger — one row per money movement
 await invoices.transactions()                 // all org transactions
@@ -49,8 +52,29 @@ await invoices.get(final.id)
 await invoices.void(final.id, 'issued in error')
 ```
 
-Errors throw `InvoiceError` (`.status`, `.code`): `409 not_draft` (edit a finalized
-invoice), `409 overpayment` / `409 already_paid`, `404 customer_not_found`.
+Errors throw `InvoiceError` (`.status`, `.code`): `403 forbidden` (with the missing permission, e.g. `invoice.write`),
+`409 not_draft` (edit a finalized invoice), `409 overpayment` / `409 already_paid`, `404 customer_not_found`.
+
+### Deprecated names
+
+Until 0.3.0 the client and the service spoke camelCase. A caller that has not moved (billing-service, stripe-service, apps)
+still builds and runs: **every old name is kept as a deprecated alias** and goes when the last caller has moved.
+
+| | Old | Now |
+|---|---|---|
+| options | `baseUrl`, `orgId` | `base_url`, `org_id` |
+| invoice | `shortId`, `customerId`, `customerName`, `subtotalCents`, `totalCents`, `amountPaidCents`, `balanceCents`, `issuedAt`, `dueAt`, `createdAt`, `updatedAt` | `short_id`, `customer_id`, `customer_name`, `subtotal_cents`, `total_cents`, `amount_paid_cents`, `balance_cents`, `issued_at`, `due_at`, `created_at`, `updated_at` |
+| line | `unitPriceCents`, `amountCents`, `productId` | `unit_price_cents`, `amount_cents`, `product_id` |
+| transaction | `invoiceId`, `invoiceNumber`, `customerId`, `customerName`, `amountCents`, `createdAt` | `invoice_id`, `invoice_number`, `customer_id`, `customer_name`, `amount_cents`, `created_at` |
+| inputs | `customerId`, `unitPriceCents`, `productId`, `issuedAt`, `dueAt`, `amountCents` | `customer_id`, `unit_price_cents`, `product_id`, `issued_at`, `due_at`, `amount_cents` |
+
+On **answers** the old names are readable properties (`invoice.totalCents`) but not data: they are non-enumerable getters of
+the snake_case field, so `JSON.stringify`, spreading and `toEqual` see the snake_case object only. On **inputs** the old names
+are renamed to snake_case before they are sent, and the new name wins when both are given. The types carry the aliases
+marked `@deprecated`. The method names (`recordPayment`, `invoiceTransactions`, …) are unchanged. The GraphQL module's schema is
+camelCase, as that contract's own, and resolves from the snake_case data.
+
+The service needs **invoice-service 0.3.0**: an older service answers camelCase and this client no longer reads it.
 
 ## CLI plugin
 
@@ -58,11 +82,30 @@ invoice), `409 overpayment` / `409 already_paid`, `404 customer_not_found`.
 import { buildInvoiceCommand } from '@baseworks/invoice/cli'
 
 program.addCommand(buildInvoiceCommand({ http, cliName: 'dtab' }))
+// the CLI reads and sends the service's snake_case, so it needs invoice-service 0.3.0
 // dtab invoices | inv   list (--status) · create · get · update · finalize · pay · void
 //   dtab invoices create --customer <ref> --currency USD --line "Consulting|10|150.00"
 //   dtab invoices pay <ref> --amount 150.00 --method bank
 //   dtab invoices payments [<ref>]   (the transaction ledger)
 ```
+
+## MCP tools
+
+`@baseworks/invoice/mcp` is the tool set a model uses, for an MCP server built with `@baseworks/mcp` (`composeTools(invoiceTools())`;
+`ctx.clients.invoice` is an `InvoiceClient` built from the realm token). `@baseworks/mcp` is a dependency, the MCP SDK an
+optional peer.
+
+| Tool | Access | Permission |
+|---|---|---|
+| `invoice_list`, `invoice_get`, `invoice_transactions` | read | `invoice.read` |
+| `invoice_create`, `invoice_update` (drafts only) | write | `invoice.write` |
+| `invoice_finalize` (irreversible) | write | `invoice.finalize` |
+| `invoice_record_payment` | write | `invoice.record_payment` |
+| `invoice_void` (irreversible) | write | `invoice.void` |
+
+A tool is a thin wrapper over the same client, so it can never do what the API would refuse, and `permission` is the name
+the service registered with org-service, used to hide a tool from somebody who may not use it. Money is integer cents; a
+finalized invoice is never edited.
 
 ## Service integration
 
@@ -72,7 +115,8 @@ import { InvoiceEvents, TransactionEvents } from '@baseworks/invoice/events'
 ```
 
 Projections `invoices` → `read_invoices`, `transactions` → `read_transactions`
-(one row per payment). Tenant = org id.
+(one row per payment). Tenant = org id. Event payloads are snake_case since 0.3.0; older camelCase events still fold
+(foldbase reads a snake_case path from a camelCase payload).
 
 ## See also
 

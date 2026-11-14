@@ -4,8 +4,13 @@ The per-org **accounts-receivable ledger** capability service (ADR-010).
 Foldbase-backed, org-scoped (tenant = org id). Membership via org-service; invoices
 reference a customer, resolved + validated against customers-service.
 
-- **Client / CLI**: [`@baseworks/invoice`](./clients/ts) (npm).
+- **Client / CLI / MCP tools**: [`@baseworks/invoice`](./clients/ts) (npm).
 - **Runtime**: Hono + `@baseworks/sdk` over the shared foldbase.
+
+**In the local realm:** port 3010, published by the gateway at `/v1/invoice`.
+From the workspace root: `just start invoice` · `just logs invoice` · `just restart invoice`.
+See the workspace [README](../../README.md) for the whole map and
+[AGENTS.md](../../AGENTS.md) for the rules every service here follows.
 
 ## Model
 
@@ -14,21 +19,65 @@ per-org number, freezes lines + totals (immutable after). Payments apply to the
 balance (overpayment rejected) and, in addition to updating the invoice, write a
 row to the **transaction ledger** (`read_transactions`, one row per money movement).
 
-## REST surface
+## Surfaces
 
-`Authorization: Bearer <identity-jwt>` + `X-Org-Id: <org>`.
+The mounts follow the workspace ADR 0003:
 
-| Method | Path | |
+| Mount | What |
+|---|---|
+| `/api` | The API, discovery (`/api/.well-known/service`) and the contract (`/api/openapi.yaml`). A gateway publishes it at `/v1/invoice`, replacing that prefix with `/api`. |
+| `/healthz` | Liveness, at the root only. |
+| `/ui`, `/_` | Not mounted: this service has no pages and no service-to-service routes yet. |
+| `/` and `/v1` | **Legacy aliases** of the same routes, with the same gates, for callers that predate `/api` (stripe-service and billing-service through the published client, a gateway that strips `/v1/invoice` without adding `/api`). They go once every caller names `/api`. |
+
+`Authorization: Bearer <realm token | bwt_ API token>` + `X-Org-Id: <org>` (an id, a slug or a short id). Paths below are
+under `/api`.
+
+| Method | Path | Needs |
 |---|---|---|
-| `GET` | `/invoices` | list (`?status`, `?limit&offset`) |
-| `GET` | `/invoices/:ref` | one invoice (lines, totals, balance) |
-| `POST` | `/invoices` | create draft (resolves the customer) |
-| `PATCH` | `/invoices/:ref` | edit draft |
-| `POST` | `/invoices/:ref/finalize` | assign number + freeze |
-| `POST` | `/invoices/:ref/payments` | record a payment |
-| `POST` | `/invoices/:ref/void` | void |
-| `GET` | `/invoices/:ref/payments` | this invoice's transactions |
-| `GET` | `/transactions` | the org's whole payment ledger |
+| `GET` | `/invoices` | `invoice.read` — list (`?status`, `?limit&offset`) |
+| `GET` | `/invoices/:ref` | `invoice.read` — one invoice (lines, totals, balance) |
+| `POST` | `/invoices` | `invoice.write` — create a draft (resolves the customer) |
+| `PATCH` | `/invoices/:ref` | `invoice.write` — edit a draft |
+| `POST` | `/invoices/:ref/finalize` | `invoice.finalize` — assign number + freeze |
+| `POST` | `/invoices/:ref/payments` | `invoice.record_payment` — record a payment |
+| `POST` | `/invoices/:ref/void` | `invoice.void` — void |
+| `GET` | `/invoices/:ref/payments` | `invoice.read` — this invoice's transactions |
+| `GET` | `/transactions` | `invoice.read` — the org's whole payment ledger |
+
+Every field is **snake_case** (`short_id`, `customer_id`, `total_cents`, `unit_price_cents`, …). A request body that still
+uses the old camelCase names (`customerId`, `unitPriceCents`, `productId`, `issuedAt`, `dueAt`, `amountCents`) is read the
+way it was meant; answers are snake_case only. The contract is [`openapi.yaml`](./openapi.yaml).
+
+## Who may do what
+
+This service decides nothing by role. At boot it tells org-service what its actions ask for (the app `invoice`,
+`POST /_/apps/register`, retried in the background; until it succeeds everybody is refused), and for each request it
+asks org-service, with the caller's own token, which of them the caller has in that organization. Each route names the
+one it needs; no route is open by default, and when org-service cannot be asked the answer is `502 authz_unavailable`, not
+yes. A permission answer is remembered for a few seconds **per credential** (`credentialKey(principal)`), never per person:
+the same person's session, read-only token and agent get different answers.
+
+| Action | Minimum role | Access | For |
+|---|---|---|---|
+| `invoice.read` | viewer | read | listing and reading invoices and payments |
+| `invoice.write` | member | write | drafting, editing a draft |
+| `invoice.finalize` | member | write | issuing a draft (number, frozen) |
+| `invoice.record_payment` | member | write | recording money received |
+| `invoice.void` | member | write | cancelling an issued invoice |
+
+A read-only credential (a read-only API token, an agent or key with read access) can read and never write. A service token
+is a plane caller acting as itself (stripe-service records payments this way): it is not asked about, and which services may
+do what is not narrowed yet.
+
+Who is acting is on every event: each emit carries the audit envelope of the request (`auditOf(c, { org_id })`), and the
+event's `actor` is `user:<id>`, `agent:<name>@<handle>`, `machine:<key>@<org>` or `service:<name>`.
+
+## Customers
+
+An invoice references a customer. On create and update the reference (id, short id or external id) is resolved against
+customers-service with `@baseworks/customers` (snake_case options), **forwarding the request's realm token** and the
+organization it resolved: an API token never travels past this service. The customer's name is snapshotted onto the invoice.
 
 ## The org is resolved, not taken at its word
 
@@ -36,16 +85,47 @@ row to the **transaction ledger** (`read_transactions`, one row per money moveme
 console sends the id it has, a CLI that ran `use acme` sends the slug. The org
 id is also the storage tenant, and invoice numbers are consecutive *per tenant*,
 so taking the header verbatim would give one organization two number sequences.
+`requireOrg` (`@baseworks/org/hono`) resolves it through the PDP, and the canonical id is what this service stores against.
 
-The PDP answers with the scope it resolved, and that canonical id is what this
-service stores against.
+## Stored events
+
+Payload fields are snake_case since 0.3.0 (`customer_id`, `subtotal_cents`, `short_id`, …), and so are the lines inside
+`lines` (`unit_price_cents`, `amount_cents`, `product_id`). Events written before are camelCase and stay so in the log: foldbase
+reads a snake_case path from a camelCase payload, and the store reads old lines. **A release that writes snake_case cannot
+be rolled back**: 0.2.x reads the new events as if their fields were missing. Deploy it after foldbase 0.5.1 (the version
+with the fallback) and after org-service, which must know how to register apps.
 
 ## Env
 
-`FOLDBASE_SERVICE_URL`, `ORG_SERVICE_URL`, `CUSTOMERS_SERVICE_URL`, `JWT_SECRET`,
-`PORT` (default 3000).
+| Variable | |
+|---|---|
+| `FOLDBASE_SERVICE_URL` | the shared foldbase |
+| `ORG_SERVICE_URL` | org-service's own address (membership, permissions, registration) |
+| `CUSTOMERS_SERVICE_URL` | customers-service (its `/` mount or `/api`) |
+| `AUTH_URL` | auth-service's API: accepts `bwt_` API tokens (the exchange) and gives this service its own token to register with |
+| `INVOICE_SERVICE_CLIENT_ID` | the name it registers as; default `invoice` |
+| `INVOICE_SERVICE_CLIENT_SECRET` | its secret at auth-service (`AUTH_SERVICE_CLIENTS`) |
+| `INVOICE_PERMISSION_CACHE_SECONDS` | how long a permission answer is kept; default 15 |
+| `APP_PUBLIC_URL` | the origin it tells org-service it lives at (optional) |
+| `JWT_SECRET` | only in a realm still on the shared secret |
+| `PORT` | default 3000 |
+
+## MCP tools
+
+`@baseworks/invoice/mcp` exports `invoiceTools()` for an MCP server built with `@baseworks/mcp` (`invoice_list`,
+`invoice_get`, `invoice_transactions`, `invoice_create`, `invoice_update`, `invoice_finalize`, `invoice_record_payment`,
+`invoice_void`). See the [client README](./clients/ts/README.md). mcp-service has not composed them yet.
+
+## Tests
+
+`pnpm test`: the principal matrix (every write route × every kind of principal, refused writes store nothing), the audit
+envelope per kind, old-shaped events beside new ones, the surfaces, the source grep, and
+`src/__tests__/e2e/realm.e2e.test.ts`: real auth, iam, org and customers in one process.
 
 ## Run
 
-Runs inside the local plane ([`infra/local`](../../infra/local)). Image via justfile:
-`just build-docker <tag>` → `ghcr.io/dotlabshq/invoice-service:<tag>`.
+From the workspace root: `just start invoice` (see the workspace
+[README](../../README.md)). A container image is built with this repo's own
+justfile — `just build-docker <tag>` → `ghcr.io/dotlabshq/invoice-service:<tag>` — but the
+local cluster manifests in `deploy/local` do not carry this service yet; only
+auth, org and iam are published there.
