@@ -400,3 +400,45 @@ describe('6. a machine: an organization key, and what the owner leaving does', (
     expect((await eventsIn(A.id)).length).toBe(before)
   })
 })
+
+describe('7. 1.1.0: a mirror, a payment_id, the list\'s filters and the fiscal state, through the real exchange', () => {
+  const DOC = { source: 'stripe', external_ref: { system: 'stripe', id: 'in_e2e', livemode: false }, customer_id: '', currency: 'EUR', lines: [{ description: 'Starter', quantity: 1, unit_price_cents: 900, amount_cents: 900 }], subtotal_cents: 900, tax_cents: 0, total_cents: 900, status: 'finalized', issued_at: 1, provider_updated_at: 10 }
+
+  it('a write API token mirrors a document; a read-only one is refused, and a member cannot set the fiscal state', async () => {
+    const rw = (await iam('POST', '/tokens', { token: P.dan.session, body: { name: 'dan-rw', type: 'user', scopes: ['read', 'write'] } })).body['secret'] as string
+    const ro = (await iam('POST', '/tokens', { token: P.dan.session, body: { name: 'dan-ro', type: 'user', scopes: ['read'] } })).body['secret'] as string
+    const before = (await eventsIn(A.id)).length
+    const refused = await inv('PUT', '/invoices/mirror', { token: ro, org: 'acme', body: { ...DOC, customer_id: acme } })
+    expect(refused.status).toBe(403)
+    expect(refused.body).toMatchObject({ permission: 'invoice.mirror' })
+    expect((await eventsIn(A.id)).length).toBe(before)
+
+    bwtOnward.length = 0
+    const made = await inv('PUT', '/invoices/mirror', { token: rw, org: 'acme', body: { ...DOC, customer_id: acme } })
+    expect(made.status).toBe(200)
+    expect(made.body).toMatchObject({ created: true, invoice: { source: 'stripe', number: null, payment_status: 'unpaid', customer_name: 'Acme Ltd' } })
+    expect(bwtOnward).toEqual([])
+    const id = made.body['invoice'].id
+
+    // the payment link, twice: once
+    const pay = { amount_cents: 900, method: 'stripe', reference: 'pi_e2e', payment_id: 'pay_e2e' }
+    expect((await inv('POST', `/invoices/${id}/payments`, { token: rw, org: 'acme', body: pay })).body['invoice']).toMatchObject({ status: 'paid', payment_status: 'paid' })
+    await inv('POST', `/invoices/${id}/payments`, { token: rw, org: 'acme', body: pay })
+    const one = (await inv('GET', `/invoices/${id}`, { token: ro, org: 'acme' })).body['invoice']
+    expect(one.payments).toHaveLength(1)
+    expect(one).toMatchObject({ amount_paid_cents: 900 })
+    // read-only verbs
+    expect((await inv('POST', `/invoices/${id}/void`, { token: rw, org: 'acme', body: {} })).body).toMatchObject({ error: 'mirrored', source: 'stripe' })
+
+    // the list shows paid and unpaid, and filters
+    const paid = (await inv('GET', '/invoices?payment_status=paid&source=stripe', { token: ro, org: 'acme' })).body['invoices']
+    expect(paid.map((i: { id: string }) => i.id)).toEqual([id])
+
+    // fiscal: a member's write token lacks the permission; the organization's admin has it
+    expect((await inv('PUT', `/invoices/${id}/fiscal`, { token: rw, org: 'acme', body: { status: 'queued' } })).status).toBe(200) // dan is an admin
+    expect((await inv('PUT', `/invoices/${id}/fiscal`, { token: P.carol.session, org: 'acme', body: { status: 'submitted' } })).status).toBe(403)
+    const fiscal = (await eventsIn(A.id)).find((e) => e.type === 'InvoiceFiscalChanged')!
+    expect(fiscal.actor).toBe(`user:${P.dan.id}`)
+    expect((fiscal as any).metadata.audit).toMatchObject({ via: 'token', org_id: A.id })
+  })
+})

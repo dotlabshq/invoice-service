@@ -2,6 +2,7 @@ import { Hono } from 'hono'
 import { zValidator } from '@hono/zod-validator'
 import { z } from 'zod'
 import { createCustomersClient, CustomersError } from '@baseworks/customers'
+import { FISCAL_STATUSES, INVOICE_SOURCES } from '@baseworks/invoice/events'
 import { requireOrg } from '@baseworks/org/hono'
 import { auditOf, requireAuth } from '../lib/auth.js'
 import { permit, type OrgAccess } from '../lib/org.js'
@@ -14,20 +15,63 @@ const LineSchema = z.object({
   product_id: z.string().optional(),
 })
 
+// snake_case keys, at most 50, a string (500 chars at most), number, boolean or null each: checked again by the store.
+const MetadataSchema = z.record(z.union([z.string().max(500), z.number(), z.boolean(), z.null()]))
+
 const CreateSchema = z.object({
   customer_id: z.string().min(1), // a customer ref (id / short_id / external_id)
   currency: z.string().length(3),
   lines: z.array(LineSchema).min(1),
+  metadata: MetadataSchema.optional(),
 })
 
 const UpdateSchema = z.object({
   customer_id: z.string().min(1).optional(),
   lines: z.array(LineSchema).min(1).optional(),
-}).refine((d) => d.customer_id !== undefined || d.lines !== undefined, { message: 'Provide customer_id and/or lines' })
+  metadata: MetadataSchema.optional(),
+}).refine((d) => d.customer_id !== undefined || d.lines !== undefined || d.metadata !== undefined, { message: 'Provide customer_id, lines and/or metadata' })
 
 const FinalizeSchema = z.object({ issued_at: z.number().int().optional(), due_at: z.number().int().optional() })
-const PaymentSchema = z.object({ amount_cents: z.number().int().positive(), method: z.string().optional(), reference: z.string().optional() })
+const PaymentSchema = z.object({ amount_cents: z.number().int().positive(), method: z.string().optional(), reference: z.string().optional(), payment_id: z.string().min(1).max(200).optional() })
 const VoidSchema = z.object({ reason: z.string().optional() })
+
+const ExternalRefSchema = z.object({
+  system: z.string().min(1).max(60),
+  id: z.string().min(1).max(200),
+  number: z.string().max(200).optional(),
+  url: z.string().max(2000).optional(),
+  pdf_url: z.string().max(2000).optional(),
+  account_id: z.string().max(200).optional(),
+  livemode: z.boolean().optional(),
+})
+// The provider's whole document. `source` is checked apart: 'local' is a 422, not a validation error.
+const MirrorSchema = z.object({
+  source: z.string(),
+  external_ref: ExternalRefSchema,
+  customer_id: z.string().min(1),
+  currency: z.string().length(3),
+  lines: z.array(z.object({
+    description: z.string(), quantity: z.number(), unit_price_cents: z.number().int(), amount_cents: z.number().int(), product_id: z.string().optional(),
+  })),
+  subtotal_cents: z.number().int(),
+  tax_cents: z.number().int(),
+  total_cents: z.number().int(),
+  status: z.enum(['finalized', 'paid', 'void']),
+  issued_at: z.number().int(),
+  due_at: z.number().int().optional(),
+  paid_at: z.number().int().optional(),
+  voided_at: z.number().int().optional(),
+  provider_updated_at: z.number().int(),
+  metadata: MetadataSchema.optional(),
+})
+const FiscalSchema = z.object({
+  status: z.enum(FISCAL_STATUSES),
+  system: z.string().max(100).optional(),
+  external_id: z.string().max(200).optional(),
+  message: z.string().max(1000).optional(),
+})
+
+const PAYMENT_STATUSES = ['unpaid', 'partially_paid', 'paid', 'not_due'] as const
 
 /**
  * The wire is snake_case (ADR-0003). Until 0.3.0 this service spoke camelCase, and callers that still do
@@ -97,7 +141,29 @@ export function invoicesRouter(store: Store, orgBaseUrl: string, org: OrgAccess,
     const limit = Math.min(parseInt(c.req.query('limit') ?? '50', 10) || 50, 500)
     const offset = parseInt(c.req.query('offset') ?? '0', 10) || 0
     const status = c.req.query('status')
-    return c.json({ invoices: await store.listInvoices(orgOf(c), { limit, offset, ...(status ? { status } : {}) }) })
+    // Filters combine with AND. A value that names nothing is a 400, not an empty list.
+    const bad = (name: string, allowed: readonly string[]) => c.json({ error: `invalid_${name}`, message: `${name} is one of ${allowed.join(', ')}` }, 400)
+    const ps = c.req.query('payment_status')
+    const payment_status = ps ? ps.split(',').map((x) => x.trim()).filter(Boolean) : []
+    if (payment_status.some((p) => !(PAYMENT_STATUSES as readonly string[]).includes(p))) return bad('payment_status', PAYMENT_STATUSES)
+    const overdue = c.req.query('overdue')
+    if (overdue !== undefined && overdue !== 'true' && overdue !== 'false') return c.json({ error: 'invalid_overdue', message: 'overdue is true or false' }, 400)
+    const source = c.req.query('source')
+    if (source && !(INVOICE_SOURCES as readonly string[]).includes(source)) return bad('source', INVOICE_SOURCES)
+    const fiscal = c.req.query('fiscal_status')
+    if (fiscal && !(FISCAL_STATUSES as readonly string[]).includes(fiscal)) return bad('fiscal_status', FISCAL_STATUSES)
+    const customer_id = c.req.query('customer_id')
+    return c.json({
+      invoices: await store.listInvoices(orgOf(c), {
+        limit, offset,
+        ...(status ? { status } : {}),
+        ...(payment_status.length ? { payment_status: payment_status as never } : {}),
+        ...(overdue === 'true' ? { overdue: true } : {}),
+        ...(source ? { source: source as never } : {}),
+        ...(fiscal ? { fiscal_status: fiscal as never } : {}),
+        ...(customer_id ? { customer_id } : {}),
+      }),
+    })
   })
 
   // The transaction ledger (all org money movements). Registered before the
@@ -109,7 +175,7 @@ export function invoicesRouter(store: Store, orgBaseUrl: string, org: OrgAccess,
   })
 
   app.get('/invoices/:ref', permit(org, 'invoice.read'), async (c) => {
-    const invoice = await store.getInvoice(orgOf(c), c.req.param('ref'))
+    const invoice = await store.getInvoice(orgOf(c), c.req.param('ref'), { payments: true })
     if (!invoice) return c.json({ error: 'not_found', message: 'Invoice not found' }, 404)
     return c.json({ invoice })
   })
@@ -121,6 +187,17 @@ export function invoicesRouter(store: Store, orgBaseUrl: string, org: OrgAccess,
     return c.json({ transactions: await store.listTransactions(orgOf(c), { invoice_id: invoice.id }) })
   })
 
+  // The provider's document, whole: creates the invoice or replaces it (workspace: one record per invoice, whatever its source).
+  // Registered before the `/:ref` routes. For services such as stripe-service and for a person's hand-entered documents.
+  app.put('/invoices/mirror', permit(org, 'invoice.mirror'), zValidator('json', MirrorSchema), async (c) => {
+    const input = c.req.valid('json')
+    if (input.source === 'local') return c.json({ error: 'invalid_source', message: 'A mirror is a document from elsewhere: source is stripe or manual' }, 422)
+    if (input.source !== 'stripe' && input.source !== 'manual') return c.json({ error: 'invalid_source', message: 'source is stripe or manual' }, 422)
+    const customer = await resolveCustomer(c.get('realm_token'), orgOf(c), input.customer_id).catch(fail)
+    const out = await store.mirrorInvoice(orgOf(c), { ...input, source: input.source, customer_id: customer.id, customer_name: customer.name }, auditOf(c, { org_id: orgOf(c) })).catch(fail)
+    return c.json(out)
+  })
+
   app.post('/invoices', permit(org, 'invoice.write'), body(CreateSchema), async (c) => {
     const input = c.req.valid('json')
     const customer = await resolveCustomer(c.get('realm_token'), orgOf(c), input.customer_id).catch(fail)
@@ -130,7 +207,7 @@ export function invoicesRouter(store: Store, orgBaseUrl: string, org: OrgAccess,
 
   app.patch('/invoices/:ref', permit(org, 'invoice.write'), body(UpdateSchema), async (c) => {
     const input = c.req.valid('json')
-    const patch: Parameters<Store['updateInvoice']>[2] = { ...(input.lines ? { lines: input.lines } : {}) }
+    const patch: Parameters<Store['updateInvoice']>[2] = { ...(input.lines ? { lines: input.lines } : {}), ...(input.metadata ? { metadata: input.metadata } : {}) }
     if (input.customer_id !== undefined) {
       const customer = await resolveCustomer(c.get('realm_token'), orgOf(c), input.customer_id).catch(fail)
       patch.customer_id = customer.id
@@ -147,6 +224,13 @@ export function invoicesRouter(store: Store, orgBaseUrl: string, org: OrgAccess,
 
   app.post('/invoices/:ref/payments', permit(org, 'invoice.record_payment'), body(PaymentSchema), async (c) => {
     const invoice = await store.recordPayment(orgOf(c), c.req.param('ref'), c.req.valid('json'), auditOf(c, { org_id: orgOf(c) })).catch(fail)
+    return c.json({ invoice })
+  })
+
+  // Where the invoice stands with a tax system. This service sends nothing to any: it records what a caller with
+  // `invoice.fiscal_update` (the accounting product's e-invoicing extension) says.
+  app.put('/invoices/:ref/fiscal', permit(org, 'invoice.fiscal_update'), zValidator('json', FiscalSchema), async (c) => {
+    const invoice = await store.setFiscal(orgOf(c), c.req.param('ref'), c.req.valid('json'), auditOf(c, { org_id: orgOf(c) })).catch(fail)
     return c.json({ invoice })
   })
 

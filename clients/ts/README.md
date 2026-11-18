@@ -55,6 +55,27 @@ await invoices.void(final.id, 'issued in error')
 Errors throw `InvoiceError` (`.status`, `.code`): `403 forbidden` (with the missing permission, e.g. `invoice.write`),
 `409 not_draft` (edit a finalized invoice), `409 overpayment` / `409 already_paid`, `404 customer_not_found`.
 
+### 1.1.0: sources, payment status, filters, fiscal state
+
+```ts
+// what is still owed, and what is late
+await invoices.list({ payment_status: ['unpaid', 'partially_paid'] })
+await invoices.list({ overdue: true, source: 'local', customer_id: 'cus_1' })   // filters combine
+
+const inv = await invoices.get(id)   // inv.payment_status, inv.source, inv.external_refs, inv.metadata, inv.fiscal, inv.payments
+
+// a provider's document, whole: creates or replaces by external_ref (system + id); `created`, `stale`
+await invoices.mirror({ source: 'stripe', external_ref: { system: 'stripe', id: 'in_…', number, url, pdf_url, account_id, livemode },
+  customer_id, currency, lines, subtotal_cents, tax_cents, total_cents, status: 'finalized', issued_at, provider_updated_at })
+
+await invoices.recordPayment(id, { amount_cents: 990, payment_id: 'pay_…' })     // the same payment_id twice records it once
+await invoices.setFiscal(id, { status: 'submitted', system: 'gib', external_id })  // needs invoice.fiscal_update
+```
+
+The CLI lists with `--payment-status unpaid,partially_paid`, `--overdue`, `--source`, `--fiscal-status`, `--customer-id`, and shows
+a PAYMENT column. A mirror (`source: stripe | manual`) is read-only except through `mirror`: `update`, `finalize` and `void`
+throw `InvoiceError` `409 mirrored`.
+
 ### Deprecated names
 
 Until 0.3.0 the client and the service spoke camelCase. A caller that has not moved (billing-service, stripe-service, apps)
@@ -101,6 +122,8 @@ optional peer.
 | `invoice_create`, `invoice_update` (drafts only) | write | `invoice.write` |
 | `invoice_finalize` (irreversible) | write | `invoice.finalize` |
 | `invoice_record_payment` | write | `invoice.record_payment` |
+
+`invoice_list` takes the same filters as the client; `invoice_record_payment` takes `payment_id`. There is no tool for the mirror upsert or the fiscal state: those are for services and for the tax-system extension.
 | `invoice_void` (irreversible) | write | `invoice.void` |
 
 A tool is a thin wrapper over the same client, so it can never do what the API would refuse, and `permission` is the name

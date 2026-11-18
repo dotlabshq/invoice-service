@@ -33,6 +33,9 @@ type InvoiceRow = {
   amount_paid_cents: number
   balance_cents: number
   created_at?: number
+  payment_status?: string
+  source?: string
+  fiscal?: { status: string } | null
 }
 
 const die = (e: unknown): never => fatal(e instanceof Error ? e.message : String(e))
@@ -64,21 +67,40 @@ function parseLine(spec: string): { description: string; quantity: number; unit_
 
 const NUMBER_COL = (v: unknown): string => (v ? `#${v}` : '—')
 
+/** The list's filters, on the bare command and on `ls`. */
+const filterOptions = (c: Command): Command =>
+  c.option('--status <status>', 'Filter: draft | finalized | paid | void')
+    .option('--payment-status <list>', 'unpaid | partially_paid | paid | not_due (comma-separated)')
+    .option('--overdue', 'Owed, with a due date in the past')
+    .option('--source <source>', 'local | stripe | manual')
+    .option('--fiscal-status <status>', 'not_submitted | queued | submitted | accepted | rejected | cancelled')
+    .option('--customer-id <id>', 'Only this customer (its id)')
+
 export function buildInvoiceCommand(deps: InvoiceCliDeps): Command {
   const { http } = deps
   const cli = deps.cliName ?? 'cli'
 
-  const listInvoices = async (opts: { output: string; status?: string }) => {
-    const q = opts.status ? `?status=${encodeURIComponent(opts.status)}` : ''
+  type ListOpts = { output: string; status?: string; paymentStatus?: string; overdue?: boolean; source?: string; fiscalStatus?: string; customerId?: string }
+  const listInvoices = async (opts: ListOpts) => {
+    const params = new URLSearchParams()
+    if (opts.status) params.set('status', opts.status)
+    if (opts.paymentStatus) params.set('payment_status', opts.paymentStatus)
+    if (opts.overdue) params.set('overdue', 'true')
+    if (opts.source) params.set('source', opts.source)
+    if (opts.fiscalStatus) params.set('fiscal_status', opts.fiscalStatus)
+    if (opts.customerId) params.set('customer_id', opts.customerId)
+    const q = params.toString() ? `?${params}` : ''
     const res = await http.get<{ invoices: InvoiceRow[] }>(`/invoices${q}`).catch(die)
     printOutput(res.invoices, opts.output, (wide) => {
       table(res.invoices, [
         { key: 'short_id', label: 'ID' },
         { key: 'number', label: 'NO', fmt: NUMBER_COL },
         { key: 'status', label: 'STATUS' },
+        { key: 'payment_status', label: 'PAYMENT', fmt: (v) => (v as string) ?? '' },
         { key: 'customer_name', label: 'CUSTOMER', fmt: (v, r) => (v as string) ?? (r as InvoiceRow).customer_id },
         { key: 'total_cents', label: 'TOTAL', fmt: (v, r) => fmtMoney(v as number, (r as InvoiceRow).currency) },
         { key: 'balance_cents', label: 'BALANCE', fmt: (v, r) => fmtMoney(v as number, (r as InvoiceRow).currency) },
+        { key: 'source', label: 'SOURCE', wide: true, fmt: (v) => (v as string) ?? 'local' },
         { key: 'created_at', label: 'CREATED', wide: true, fmt: (v) => fmtDate(v as number) },
         { key: 'id', label: 'FULL ID', wide: true },
       ] as ColDef<InvoiceRow>[], { wide, emptyHint: `No invoices yet.  Run: ${cli} invoices create --customer <ref> --currency USD --line "<desc>|<qty>|<price>"` })
@@ -86,24 +108,27 @@ export function buildInvoiceCommand(deps: InvoiceCliDeps): Command {
     }, 'id')
   }
 
-  const cmd = new Command('invoices')
+  const cmd: Command = new Command('invoices')
     .aliases(['inv', 'invoice'])
     .description('Manage invoices (org-scoped — run `use <org>` first)')
     .option(...outputOption())
-    .option('--status <status>', 'Filter: draft | finalized | paid | void')
-    .action(listInvoices)
+  filterOptions(cmd).action(listInvoices)
 
   cmd.addCommand(
-    new Command('ls')
+    filterOptions(new Command('ls')
       .description('List invoices (alias of the bare command)')
-      .option(...outputOption())
-      .option('--status <status>', 'Filter by status')
+      .option(...outputOption()))
       .action(function (this: Command) {
-        const self = this.opts() as { output?: string; status?: string }
-        const parent = (this.parent?.opts() ?? {}) as { output?: string; status?: string }
+        const self = this.opts() as ListOpts
+        const parent = (this.parent?.opts() ?? {}) as ListOpts
         return listInvoices({
           output: self.output && self.output !== 'table' ? self.output : parent.output ?? 'table',
-          status: self.status ?? parent.status,
+          ...(self.status ?? parent.status ? { status: (self.status ?? parent.status) as string } : {}),
+          ...(self.paymentStatus ?? parent.paymentStatus ? { paymentStatus: (self.paymentStatus ?? parent.paymentStatus) as string } : {}),
+          ...(self.overdue ?? parent.overdue ? { overdue: true } : {}),
+          ...(self.source ?? parent.source ? { source: (self.source ?? parent.source) as string } : {}),
+          ...(self.fiscalStatus ?? parent.fiscalStatus ? { fiscalStatus: (self.fiscalStatus ?? parent.fiscalStatus) as string } : {}),
+          ...(self.customerId ?? parent.customerId ? { customerId: (self.customerId ?? parent.customerId) as string } : {}),
         })
       }),
   )

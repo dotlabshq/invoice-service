@@ -1,5 +1,5 @@
-import type { InvoiceStatus } from './events.js'
-export type { InvoiceStatus } from './events.js'
+import type { FiscalStatus, InvoiceSource, InvoiceStatus } from './events.js'
+export type { FiscalStatus, InvoiceSource, InvoiceStatus } from './events.js'
 
 // ── read-model row (snake_case — foldbase read_invoices table) ────────────────
 
@@ -19,6 +19,20 @@ export interface InvoiceRow {
   due_at: number // 0 = none
   created_at: number
   updated_at: number
+  // 1.1.0: NULL on rows written before it (read as `local`, no refs, `{}`, no tax, no fiscal state).
+  source: string | null
+  mirror_key: string | null
+  external_refs: string | null // JSON array
+  metadata: string | null // JSON object
+  tax_cents: number | null
+  paid_at: number | null
+  voided_at: number | null
+  provider_updated_at: number | null
+  fiscal_status: string | null
+  fiscal_system: string | null
+  fiscal_external_id: string | null
+  fiscal_message: string | null
+  fiscal_updated_at: number | null
 }
 
 // ── REST DTOs (snake_case, as every service in the realm speaks: ADR-0003) ───
@@ -51,6 +65,40 @@ export interface InvoiceLineDeprecated {
 }
 export type InvoiceLine = InvoiceLineDto & InvoiceLineDeprecated
 
+/** A reference to the same document in another system. At most 10 per invoice. */
+export interface ExternalRef {
+  system: string
+  id: string
+  number?: string
+  url?: string
+  pdf_url?: string
+  account_id?: string
+  livemode?: boolean
+}
+
+export type Metadata = Record<string, string | number | boolean | null>
+
+/** `unpaid`, `partially_paid`, `paid`; `not_due` for a draft and a void invoice. Derived, never stored. */
+export type PaymentStatus = 'unpaid' | 'partially_paid' | 'paid' | 'not_due'
+
+export interface Fiscal {
+  status: FiscalStatus
+  system: string | null
+  external_id: string | null
+  message: string | null
+  updated_at: number
+}
+
+/** One payment on an invoice, as `GET /invoices/:ref` lists them. */
+export interface InvoicePayment {
+  payment_id: string
+  amount_cents: number
+  currency: string
+  method: string | null
+  reference: string | null
+  paid_at: number
+}
+
 export interface InvoiceDto {
   id: string
   short_id: string
@@ -70,6 +118,15 @@ export interface InvoiceDto {
   due_at: number | null
   created_at: number
   updated_at: number
+  /** `local` (made here), `stripe`, `manual` (entered from a document issued elsewhere). Old invoices are `local`. */
+  source: InvoiceSource
+  external_refs: ExternalRef[]
+  metadata: Metadata
+  tax_cents: number
+  payment_status: PaymentStatus
+  fiscal: Fiscal | null
+  /** Only `GET /invoices/:ref` includes the payments. */
+  payments?: InvoicePayment[]
 }
 
 export interface InvoiceDeprecated {
@@ -116,6 +173,7 @@ export interface CreateInvoiceInput {
   customer_id?: string
   currency: string
   lines: InvoiceLineInput[]
+  metadata?: Metadata
   /** @deprecated Send `customer_id`. */
   customerId?: string
 }
@@ -123,6 +181,8 @@ export interface CreateInvoiceInput {
 export interface UpdateInvoiceInput {
   customer_id?: string
   lines?: InvoiceLineInput[]
+  /** Replaces the invoice's metadata. */
+  metadata?: Metadata
   /** @deprecated Send `customer_id`. */
   customerId?: string
 }
@@ -142,8 +202,58 @@ export interface RecordPaymentInput {
   amount_cents?: number
   method?: string
   reference?: string
+  /** The pay record this settles. Idempotency key: the same id twice changes nothing. */
+  payment_id?: string
   /** @deprecated Send `amount_cents`. */
   amountCents?: number
+}
+
+export interface ListInvoicesOptions {
+  limit?: number
+  offset?: number
+  status?: string
+  /** One or several (an array is sent comma-separated). */
+  payment_status?: PaymentStatus | PaymentStatus[]
+  /** Unpaid or partially paid, with a due date in the past. */
+  overdue?: boolean
+  source?: InvoiceSource
+  fiscal_status?: FiscalStatus
+  customer_id?: string
+}
+
+/** The provider's whole document, for `PUT /invoices/mirror`. */
+export interface MirrorInvoiceInput {
+  source: 'stripe' | 'manual'
+  external_ref: ExternalRef
+  customer_id: string
+  currency: string
+  lines: Array<{ description: string; quantity: number; unit_price_cents: number; amount_cents: number; product_id?: string }>
+  subtotal_cents: number
+  tax_cents: number
+  total_cents: number
+  status: 'finalized' | 'paid' | 'void'
+  issued_at: number
+  due_at?: number
+  paid_at?: number
+  voided_at?: number
+  /** The provider's own "updated" time: an upsert older than what is stored is ignored. */
+  provider_updated_at: number
+  metadata?: Metadata
+}
+
+export interface MirrorResult {
+  invoice: Invoice
+  /** True when this call created the invoice. */
+  created: boolean
+  /** True when the document was older than the one stored and was ignored. */
+  stale?: boolean
+}
+
+export interface FiscalInput {
+  status: FiscalStatus
+  system?: string
+  external_id?: string
+  message?: string
 }
 
 // ── transactions (the ledger) ─────────────────────────────────────────────────
@@ -159,6 +269,7 @@ export interface TransactionRow {
   currency: string
   method: string
   reference: string
+  payment_id: string | null
   created_at: number
   updated_at: number
 }
@@ -174,6 +285,7 @@ export interface TransactionDto {
   currency: string
   method: string | null
   reference: string | null
+  payment_id: string | null
   created_at: number
 }
 

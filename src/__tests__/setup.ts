@@ -55,9 +55,9 @@ export function makeServiceToken(name = 'svc'): string {
 /** What a role is allowed by this service's manifest, the way org-service would answer. */
 const BY_ROLE: Record<string, string[]> = {
   viewer: ['invoice.read'],
-  member: ['invoice.read', 'invoice.write', 'invoice.finalize', 'invoice.record_payment', 'invoice.void'],
-  admin: ['invoice.read', 'invoice.write', 'invoice.finalize', 'invoice.record_payment', 'invoice.void'],
-  owner: ['invoice.read', 'invoice.write', 'invoice.finalize', 'invoice.record_payment', 'invoice.void'],
+  member: ['invoice.read', 'invoice.write', 'invoice.finalize', 'invoice.record_payment', 'invoice.void', 'invoice.mirror'],
+  admin: ['invoice.read', 'invoice.write', 'invoice.finalize', 'invoice.record_payment', 'invoice.void', 'invoice.mirror', 'invoice.fiscal_update'],
+  owner: ['invoice.read', 'invoice.write', 'invoice.finalize', 'invoice.record_payment', 'invoice.void', 'invoice.mirror', 'invoice.fiscal_update'],
 }
 
 export interface FakeOrgOptions {

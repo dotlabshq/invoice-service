@@ -1,6 +1,10 @@
 import { newNamesOnFinalize, newNamesOnLines, newNamesOnPayment, oldNamesOnInvoice, oldNamesOnTransaction } from './compat.js'
 import type {
   Invoice,
+  ListInvoicesOptions,
+  MirrorInvoiceInput,
+  MirrorResult,
+  FiscalInput,
   Transaction,
   CreateInvoiceInput,
   UpdateInvoiceInput,
@@ -15,6 +19,17 @@ export type {
   InvoiceLine,
   InvoiceLineDto,
   InvoiceDeprecated,
+  ExternalRef,
+  Fiscal,
+  FiscalInput,
+  FiscalStatus,
+  InvoicePayment,
+  InvoiceSource,
+  ListInvoicesOptions,
+  Metadata,
+  MirrorInvoiceInput,
+  MirrorResult,
+  PaymentStatus,
   InvoiceLineDeprecated,
   TransactionDeprecated,
   InvoiceLineInput,
@@ -128,11 +143,16 @@ export class InvoiceClient {
 
   // ── invoices ──────────────────────────────────────────────────────────────
 
-  async list(opts: { limit?: number; offset?: number; status?: string } = {}): Promise<Invoice[]> {
+  async list(opts: ListInvoicesOptions = {}): Promise<Invoice[]> {
     const q = new URLSearchParams()
     if (opts.limit !== undefined) q.set('limit', String(opts.limit))
     if (opts.offset !== undefined) q.set('offset', String(opts.offset))
     if (opts.status) q.set('status', opts.status)
+    if (opts.payment_status) q.set('payment_status', [opts.payment_status].flat().join(','))
+    if (opts.overdue !== undefined) q.set('overdue', String(opts.overdue))
+    if (opts.source) q.set('source', opts.source)
+    if (opts.fiscal_status) q.set('fiscal_status', opts.fiscal_status)
+    if (opts.customer_id) q.set('customer_id', opts.customer_id)
     const qs = q.toString()
     const { invoices } = await this.api<{ invoices: Invoice[] }>('GET', `/invoices${qs ? `?${qs}` : ''}`)
     return invoices.map(oldNamesOnInvoice)
@@ -147,6 +167,19 @@ export class InvoiceClient {
   }
   async update(ref: string, input: UpdateInvoiceInput): Promise<Invoice> {
     const { invoice } = await this.api<{ invoice: Invoice }>('PATCH', `/invoices/${ref}`, newNamesOnLines(input))
+    return oldNamesOnInvoice(invoice)
+  }
+  /**
+   * Keep the provider's document (Stripe's invoice, a hand-entered one) as this invoice: creates it or replaces it by
+   * `external_ref` (system + id). An older document than the one stored is ignored (`stale`). Needs `invoice.mirror`.
+   */
+  async mirror(input: MirrorInvoiceInput): Promise<MirrorResult> {
+    const r = await this.api<MirrorResult>('PUT', '/invoices/mirror', input)
+    return { ...r, invoice: oldNamesOnInvoice(r.invoice) }
+  }
+  /** Record where the invoice stands with a tax system. Needs `invoice.fiscal_update`; nothing is sent to any tax system. */
+  async setFiscal(ref: string, input: FiscalInput): Promise<Invoice> {
+    const { invoice } = await this.api<{ invoice: Invoice }>('PUT', `/invoices/${ref}/fiscal`, input)
     return oldNamesOnInvoice(invoice)
   }
   async finalize(ref: string, input: FinalizeInvoiceInput = {}): Promise<Invoice> {

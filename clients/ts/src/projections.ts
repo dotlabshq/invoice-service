@@ -23,6 +23,8 @@ export const readInvoices = defineProjection('invoices', InvoiceEvents, (on) => 
     issued_at: 0,
     due_at: 0,
     short_id: e.short_id,
+    source: e.source ?? null,
+    metadata: e.metadata ?? null,
     created_at: e.at,
   })),
   InvoiceUpdated: on.InvoiceUpdated.upsert((e) => ({
@@ -31,6 +33,7 @@ export const readInvoices = defineProjection('invoices', InvoiceEvents, (on) => 
     lines: e.lines,
     subtotal_cents: e.subtotal_cents,
     total_cents: e.total_cents,
+    metadata: e.metadata ?? null,
   })),
   InvoiceFinalized: on.InvoiceFinalized.upsert((e) => ({
     number: e.number,
@@ -47,6 +50,37 @@ export const readInvoices = defineProjection('invoices', InvoiceEvents, (on) => 
   })),
   InvoiceVoided: on.InvoiceVoided.upsert(() => ({
     status: 'void',
+  })),
+  // The provider's whole document. `number` is 0 and stays 0: a mirror has no number of the organization's own.
+  InvoiceMirrored: on.InvoiceMirrored.upsert((e) => ({
+    source: e.source,
+    mirror_key: e.mirror_key,
+    external_refs: e.external_refs,
+    customer_id: e.customer_id,
+    customer_name: e.customer_name,
+    currency: e.currency,
+    lines: e.lines,
+    number: 0,
+    status: e.status,
+    subtotal_cents: e.subtotal_cents,
+    tax_cents: e.tax_cents,
+    total_cents: e.total_cents,
+    amount_paid_cents: e.amount_paid_cents,
+    issued_at: e.issued_at,
+    due_at: e.due_at,
+    paid_at: e.paid_at,
+    voided_at: e.voided_at,
+    provider_updated_at: e.provider_updated_at,
+    metadata: e.metadata,
+    short_id: e.short_id,
+    created_at: e.created_at,
+  })),
+  InvoiceFiscalChanged: on.InvoiceFiscalChanged.upsert((e) => ({
+    fiscal_status: e.status,
+    fiscal_system: e.system,
+    fiscal_external_id: e.external_id,
+    fiscal_message: e.message,
+    fiscal_updated_at: e.at,
   })),
 }))
 
@@ -65,6 +99,7 @@ export const readTransactions = defineProjection('transactions', TransactionEven
     currency: e.currency,
     method: e.method,
     reference: e.reference,
+    payment_id: e.payment_id ?? null,
     created_at: e.at,
   })),
 }))

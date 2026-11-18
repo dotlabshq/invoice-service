@@ -37,6 +37,9 @@ export const InvoiceEvents = defineAggregate('invoice', {
     subtotal_cents: z.number().int(),
     total_cents: z.number().int(),
     short_id: z.string().min(1),
+    // 1.1.0. Absent from older events: the read model holds NULL, and the service reads that as `local` and `{}`.
+    source: z.string().optional(),
+    metadata: z.string().optional(), // JSON object, serialized
     at: z.number().int(),
   }),
   // Draft edited (customer / lines). Only valid while status = draft.
@@ -46,6 +49,7 @@ export const InvoiceEvents = defineAggregate('invoice', {
     lines: z.string(),
     subtotal_cents: z.number().int(),
     total_cents: z.number().int(),
+    metadata: z.string().optional(), // 1.1.0
     at: z.number().int(),
   }),
   // Finalize: assign the per-org number, freeze lines + totals, set issue/due.
@@ -67,13 +71,52 @@ export const InvoiceEvents = defineAggregate('invoice', {
     status: InvoiceStatus,
     method: z.string(),
     reference: z.string(),
+    payment_id: z.string().optional(), // 1.1.0: the pay record this settles; the idempotency key when present
     at: z.number().int(),
   }),
   InvoiceVoided: z.object({
     reason: z.string(),
     at: z.number().int(),
   }),
+  // 1.1.0. The provider's document, whole (absolute values like every event here), by (system, external id): the
+  // first one creates the invoice, the next ones replace it. A mirror never takes a number: `number` stays 0.
+  InvoiceMirrored: z.object({
+    source: z.string(), // 'stripe' | 'manual'
+    mirror_key: z.string().min(1), // `${system}:${external_id}`
+    external_refs: z.string(), // JSON array, serialized
+    customer_id: z.string().min(1),
+    customer_name: z.string(),
+    currency: z.string().length(3),
+    lines: z.string(),
+    subtotal_cents: z.number().int(),
+    tax_cents: z.number().int(),
+    total_cents: z.number().int(),
+    amount_paid_cents: z.number().int(), // from the payment entries, not from the provider
+    status: InvoiceStatus,
+    issued_at: z.number().int(),
+    due_at: z.number().int(), // 0 = none
+    paid_at: z.number().int(), // 0 = none
+    voided_at: z.number().int(), // 0 = none
+    provider_updated_at: z.number().int(),
+    metadata: z.string(),
+    short_id: z.string().min(1),
+    created_at: z.number().int(),
+    at: z.number().int(),
+  }),
+  // 1.1.0. Where the invoice stands with a tax system. Only changed through `invoice.fiscal_update`.
+  InvoiceFiscalChanged: z.object({
+    status: z.string(), // FISCAL_STATUSES
+    system: z.string(),
+    external_id: z.string(),
+    message: z.string(),
+    at: z.number().int(),
+  }),
 })
+
+export const FISCAL_STATUSES = ['not_submitted', 'queued', 'submitted', 'accepted', 'rejected', 'cancelled'] as const
+export type FiscalStatus = (typeof FISCAL_STATUSES)[number]
+export const INVOICE_SOURCES = ['local', 'stripe', 'manual'] as const
+export type InvoiceSource = (typeof INVOICE_SOURCES)[number]
 
 /**
  * The transaction ledger — one stream (and one read-model row) PER money movement,
@@ -96,6 +139,7 @@ export const TransactionEvents = defineAggregate('transaction', {
     currency: z.string().length(3),
     method: z.string(),
     reference: z.string(),
+    payment_id: z.string().optional(), // 1.1.0
     at: z.number().int(),
   }),
 })

@@ -14,7 +14,7 @@
  */
 import { z } from 'zod'
 import { defineTool, type McpTool } from '@baseworks/mcp'
-import type { InvoiceClient } from './client.js'
+import type { FiscalStatus, InvoiceClient, InvoiceSource, PaymentStatus } from './client.js'
 
 /** What `ctx.clients` must hold for these tools. */
 export interface InvoiceMcpClients { invoice: InvoiceClient }
@@ -37,16 +37,27 @@ export function invoiceTools(): McpTool<InvoiceMcpClients>[] {
       title: 'List invoices',
       description:
         'Lists the organization\'s invoices, newest first. Narrow with `status`: draft (being prepared, no number yet), finalized (issued, owed), paid or void. ' +
-        'Each invoice has its totals, the amount paid and the `balance_cents` still owed; money is integer cents. Returns `{ invoices }`. Read only.',
+        'Each invoice has its totals, the amount paid, the `balance_cents` still owed and a `payment_status` (unpaid, partially_paid, paid; not_due for a draft or void invoice), so the answer to "what is unpaid" is one call: ' +
+        'filter with `payment_status`, `overdue`, `source`, `fiscal_status` and `customer_id`; filters combine. Money is integer cents. Returns `{ invoices }`. Read only.',
       input: z.object({
         status: z.enum(['draft', 'finalized', 'paid', 'void']).optional().describe('Only invoices in this status.'),
+        payment_status: z.array(z.enum(['unpaid', 'partially_paid', 'paid', 'not_due'])).min(1).optional().describe('Only invoices in one of these payment states. `unpaid` and `partially_paid` are what is still owed; `not_due` is a draft or void invoice.'),
+        overdue: z.boolean().optional().describe('true: only what is owed and past its due date.'),
+        source: z.enum(['local', 'stripe', 'manual']).optional().describe('`local` was made here, `stripe` mirrors a Stripe invoice, `manual` was entered from a document issued elsewhere.'),
+        fiscal_status: z.enum(['not_submitted', 'queued', 'submitted', 'accepted', 'rejected', 'cancelled']).optional().describe('Only invoices in this state with a tax system.'),
+        customer_id: z.string().optional().describe('Only this customer\'s invoices: the customer\'s id.'),
         limit: z.number().int().min(1).max(100).optional().describe('Page size, 1 to 100 (default 25).'),
         offset: z.number().int().min(0).optional().describe('How many to skip, for the next page.'),
       }),
       access: 'read',
       permission: 'invoice.read',
-      run: async (ctx: { clients: InvoiceMcpClients }, a: { status?: string; limit?: number; offset?: number }) => ({
-        invoices: await ctx.clients.invoice.list({ limit: a.limit ?? 25, ...(a.offset ? { offset: a.offset } : {}), ...(a.status ? { status: a.status } : {}) }),
+      run: async (ctx: { clients: InvoiceMcpClients }, a: { status?: string; payment_status?: PaymentStatus[]; overdue?: boolean; source?: InvoiceSource; fiscal_status?: FiscalStatus; customer_id?: string; limit?: number; offset?: number }) => ({
+        invoices: await ctx.clients.invoice.list({
+          limit: a.limit ?? 25,
+          ...(a.offset ? { offset: a.offset } : {}), ...(a.status ? { status: a.status } : {}),
+          ...(a.payment_status ? { payment_status: a.payment_status } : {}), ...(a.overdue !== undefined ? { overdue: a.overdue } : {}),
+          ...(a.source ? { source: a.source } : {}), ...(a.fiscal_status ? { fiscal_status: a.fiscal_status } : {}), ...(a.customer_id ? { customer_id: a.customer_id } : {}),
+        }),
       }),
     }),
 
@@ -54,7 +65,7 @@ export function invoiceTools(): McpTool<InvoiceMcpClients>[] {
       name: 'invoice_get',
       title: 'Get one invoice',
       description:
-        'Returns one invoice in full: status, number (null while a draft), the customer (id and the name as it was when the invoice was drafted), every line, subtotal, total, amount paid, balance, issue and due dates. ' +
+        'Returns one invoice in full: status, number (null while a draft), the customer (id and the name as it was when the invoice was drafted), every line, subtotal, tax, total, amount paid, balance, payment status, issue and due dates, where it came from (`source`, `external_refs`) and every payment recorded on it. ' +
         '`ref` is the invoice\'s id or short id. Fails with `not_found` if there is no such invoice. Read only.',
       input: z.object({ ref: REF }),
       access: 'read',
@@ -155,10 +166,11 @@ export function invoiceTools(): McpTool<InvoiceMcpClients>[] {
         amount_cents: z.number().int().positive().describe('Integer cents received: 100.00 is 10000.'),
         method: z.string().optional().describe('e.g. bank, cash, card.'),
         reference: z.string().optional().describe('The payer\'s or processor\'s own id for this payment; makes a retry safe.'),
+        payment_id: z.string().optional().describe('The id of the payment record this settles (from pay-service); the same payment_id twice records it once. Needed to record a payment on an invoice that mirrors Stripe\'s.'),
       }),
       access: 'write',
       permission: 'invoice.record_payment',
-      async run(ctx: { clients: InvoiceMcpClients }, a: { ref: string; amount_cents: number; method?: string; reference?: string }) {
+      async run(ctx: { clients: InvoiceMcpClients }, a: { ref: string; amount_cents: number; method?: string; reference?: string; payment_id?: string }) {
         const { ref, ...input } = a
         return { invoice: await ctx.clients.invoice.recordPayment(ref, input) }
       },

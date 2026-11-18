@@ -1,21 +1,44 @@
 import { type FoldBase, FoldBaseError } from '@baseworks/foldbase'
 import { InvoiceEvents, TransactionEvents } from '@baseworks/invoice/events'
 import type { EmitAudit } from '@baseworks/auth/principal'
+import { createHash } from 'node:crypto'
+import { FISCAL_STATUSES, type FiscalStatus } from '@baseworks/invoice/events'
 import type {
+  ExternalRef,
+  Fiscal,
+  FiscalInput,
   InvoiceDto,
   InvoiceRow,
   InvoiceLineDto,
   InvoiceLineInput,
+  InvoicePayment,
+  InvoiceSource,
+  Metadata,
+  MirrorInvoiceInput,
+  PaymentStatus,
   TransactionDto,
   TransactionRow,
 } from '@baseworks/invoice'
 import { generateShortId } from '@baseworks/core'
 
 /** What a caller sends, as the routes hand it over: snake_case, the old names already renamed. */
-export interface CreateInvoiceInput { customer_id: string; currency: string; lines: InvoiceLineInput[] }
-export interface UpdateInvoiceInput { customer_id?: string; lines?: InvoiceLineInput[] }
+export interface CreateInvoiceInput { customer_id: string; currency: string; lines: InvoiceLineInput[]; metadata?: Metadata }
+export interface UpdateInvoiceInput { customer_id?: string; lines?: InvoiceLineInput[]; metadata?: Metadata }
 export interface FinalizeInvoiceInput { issued_at?: number; due_at?: number }
-export interface RecordPaymentInput { amount_cents: number; method?: string; reference?: string }
+export interface RecordPaymentInput { amount_cents: number; method?: string; reference?: string; payment_id?: string }
+/** The list's filters (1.1.0). All combine with AND. */
+export interface ListInvoicesOptions {
+  limit?: number
+  offset?: number
+  status?: string
+  payment_status?: PaymentStatus[]
+  overdue?: boolean
+  source?: InvoiceSource
+  fiscal_status?: FiscalStatus
+  customer_id?: string
+}
+/** The mirror upsert as the route hands it over: the customer already resolved and named. */
+export type MirrorInput = Omit<MirrorInvoiceInput, 'customer_id'> & { customer_id: string; customer_name: string }
 
 /**
  * Who caused a write, and the request it belongs to: `auditOf(c, { org_id })`
@@ -101,7 +124,37 @@ function priceLines(inputs: InvoiceLineInput[]): { lines: InvoiceLineDto[]; subt
   return { lines, subtotal_cents }
 }
 
+function parseJson<T>(s: string | null | undefined, fallback: T): T {
+  if (!s) return fallback
+  try {
+    return JSON.parse(s) as T
+  } catch {
+    return fallback
+  }
+}
+
+/** Where the invoice stands with its payments. Derived from the row, never stored. */
+export function paymentStatusOf(status: string, amount_paid_cents: number): PaymentStatus {
+  if (status === 'draft' || status === 'void') return 'not_due'
+  if (status === 'paid') return 'paid'
+  return amount_paid_cents > 0 ? 'partially_paid' : 'unpaid'
+}
+
+const sourceOf = (r: InvoiceRow): InvoiceSource => (r.source === 'stripe' || r.source === 'manual' ? r.source : 'local')
+
+function fiscalOf(r: InvoiceRow): Fiscal | null {
+  if (!r.fiscal_status) return null
+  return {
+    status: r.fiscal_status as FiscalStatus,
+    system: r.fiscal_system || null,
+    external_id: r.fiscal_external_id || null,
+    message: r.fiscal_message || null,
+    updated_at: r.fiscal_updated_at ?? 0,
+  }
+}
+
 function toInvoice(r: InvoiceRow): InvoiceDto {
+  const paid = r.status === 'paid'
   return {
     id: r.id,
     short_id: r.short_id,
@@ -114,12 +167,36 @@ function toInvoice(r: InvoiceRow): InvoiceDto {
     subtotal_cents: r.subtotal_cents,
     total_cents: r.total_cents,
     amount_paid_cents: r.amount_paid_cents,
-    balance_cents: r.total_cents - r.amount_paid_cents,
+    // A paid invoice owes nothing, whatever the entries add up to (a mirror may be paid before its payment is linked).
+    balance_cents: paid ? 0 : r.total_cents - r.amount_paid_cents,
     issued_at: r.issued_at > 0 ? r.issued_at : null,
     due_at: r.due_at > 0 ? r.due_at : null,
     created_at: r.created_at,
     updated_at: r.updated_at,
+    source: sourceOf(r),
+    external_refs: parseJson<ExternalRef[]>(r.external_refs, []),
+    metadata: parseJson<Metadata>(r.metadata, {}),
+    tax_cents: r.tax_cents ?? 0,
+    payment_status: paymentStatusOf(r.status, r.amount_paid_cents),
+    fiscal: fiscalOf(r),
   }
+}
+
+/** The stream of the ledger entry of one payment_id: made from it, so one payment_id is one entry. */
+export const paymentTxnId = (payment_id: string) => `pay-${createHash('sha256').update(payment_id).digest('hex').slice(0, 32)}`
+
+const METADATA_KEY = /^[a-z][a-z0-9_]*$/
+/** At most 50 keys, snake_case, values a string (500 chars at most), a number, a boolean or null. */
+export function checkMetadata(m: Metadata): Metadata {
+  const keys = Object.keys(m)
+  if (keys.length > 50) throw new StoreError(400, 'bad_metadata', 'metadata holds at most 50 keys')
+  for (const k of keys) {
+    if (!METADATA_KEY.test(k)) throw new StoreError(400, 'bad_metadata', `metadata key '${k}' must be snake_case`)
+    const v = m[k]
+    if (typeof v === 'string' && v.length > 500) throw new StoreError(400, 'bad_metadata', `metadata value of '${k}' is over 500 characters`)
+    if (!(v === null || ['string', 'number', 'boolean'].includes(typeof v))) throw new StoreError(400, 'bad_metadata', `metadata value of '${k}' must be a string, number, boolean or null`)
+  }
+  return m
 }
 
 export type Store = ReturnType<typeof createStore>
@@ -150,11 +227,41 @@ export function createStore(fb: FoldBase) {
     return row
   }
 
-  async function listInvoices(orgId: string, opts: { limit?: number; offset?: number; status?: string } = {}): Promise<InvoiceDto[]> {
+  /** A mirror is the provider's document: only the mirror upsert changes it (rule 3). */
+  function refuseMirror(row: InvoiceRow, what: string): void {
+    const source = sourceOf(row)
+    if (source !== 'local') {
+      throw Object.assign(new StoreError(409, 'mirrored', `This invoice mirrors a document from ${source}: ${what} is not done here`), { source })
+    }
+  }
+
+  /** The `where` of a list: every filter given, combined with AND. */
+  function filterOf(opts: ListInvoicesOptions): Record<string, unknown> | undefined {
+    const and: Array<Record<string, unknown>> = []
+    if (opts.status) and.push({ status: { eq: opts.status } })
+    if (opts.payment_status?.length) {
+      const one = (p: PaymentStatus): Record<string, unknown> =>
+        p === 'paid' ? { status: { eq: 'paid' } }
+        : p === 'unpaid' ? { and: [{ status: { eq: 'finalized' } }, { amount_paid_cents: { lte: 0 } }] }
+        : p === 'partially_paid' ? { and: [{ status: { eq: 'finalized' } }, { amount_paid_cents: { gt: 0 } }] }
+        : { status: { in: ['draft', 'void'] } }
+      and.push({ or: opts.payment_status.map(one) })
+    }
+    // Owed and past due: finalized (so unpaid or partly paid) with a due date that has gone by.
+    if (opts.overdue) and.push({ status: { eq: 'finalized' } }, { due_at: { gt: 0 } }, { due_at: { lt: Date.now() } })
+    if (opts.source) {
+      and.push(opts.source === 'local' ? { or: [{ source: { eq: 'local' } }, { source: { eq: null } }] } : { source: { eq: opts.source } })
+    }
+    if (opts.fiscal_status) and.push({ fiscal_status: { eq: opts.fiscal_status } })
+    if (opts.customer_id) and.push({ customer_id: { eq: opts.customer_id } })
+    return and.length ? { and } : undefined
+  }
+
+  async function listInvoices(orgId: string, opts: ListInvoicesOptions = {}): Promise<InvoiceDto[]> {
     const { q } = scoped(orgId)
-    const where = opts.status ? { status: { eq: opts.status } } : undefined
+    const where = filterOf(opts)
     const res = await q.query<InvoiceRow>('invoices', {
-      ...(where ? { where } : {}),
+      ...(where ? { where: where as never } : {}),
       sort: ['-created_at'],
       limit: opts.limit ?? 50,
       offset: opts.offset ?? 0,
@@ -162,9 +269,29 @@ export function createStore(fb: FoldBase) {
     return res.rows.map(toInvoice)
   }
 
-  async function getInvoice(orgId: string, ref: string): Promise<InvoiceDto | null> {
+  async function paymentsOf(orgId: string, invoice_id: string): Promise<InvoicePayment[]> {
+    const { q } = scoped(orgId)
+    const res = await q.query<TransactionRow>('transactions', {
+      where: { and: [{ invoice_id: { eq: invoice_id } }, { kind: { eq: 'payment' } }] } as never,
+      sort: ['created_at'],
+      limit: 500,
+    })
+    return res.rows.map((t) => ({
+      payment_id: t.payment_id || t.id,
+      amount_cents: t.amount_cents,
+      currency: t.currency,
+      method: t.method === '' ? null : t.method,
+      reference: t.reference === '' ? null : t.reference,
+      paid_at: t.created_at,
+    }))
+  }
+
+  /** One invoice; `payments: true` adds its payment entries (what `GET /invoices/:ref` answers). */
+  async function getInvoice(orgId: string, ref: string, o: { payments?: boolean } = {}): Promise<InvoiceDto | null> {
     const row = await rowByRef(orgId, ref)
-    return row ? toInvoice(row) : null
+    if (!row) return null
+    const invoice = toInvoice(row)
+    return o.payments ? { ...invoice, payments: await paymentsOf(orgId, row.id) } : invoice
   }
 
   async function createInvoice(orgId: string, input: CreateInvoiceInput & { customer_name: string }, audit: Audit): Promise<InvoiceDto> {
@@ -180,6 +307,8 @@ export function createStore(fb: FoldBase) {
       subtotal_cents,
       total_cents: subtotal_cents, // no tax in v1
       short_id: generateShortId(),
+      source: 'local',
+      metadata: JSON.stringify(checkMetadata(input.metadata ?? {})),
       at: now,
     }, audit)
     return (await getInvoice(orgId, id))!
@@ -187,6 +316,7 @@ export function createStore(fb: FoldBase) {
 
   async function updateInvoice(orgId: string, ref: string, patch: UpdateInvoiceInput & { customer_name?: string }, audit: Audit): Promise<InvoiceDto> {
     const row = await requireRow(orgId, ref)
+    refuseMirror(row, 'editing')
     const { invoices, version } = scoped(orgId)
     const expected = await version(row.id) // OCC base — captured before deciding
     if (row.status !== 'draft') throw new StoreError(409, 'not_draft', `Only draft invoices can be edited (this one is ${row.status})`)
@@ -197,6 +327,7 @@ export function createStore(fb: FoldBase) {
       lines: JSON.stringify(priced.lines),
       subtotal_cents: priced.subtotal_cents,
       total_cents: priced.subtotal_cents,
+      metadata: patch.metadata !== undefined ? JSON.stringify(checkMetadata(patch.metadata)) : (row.metadata ?? '{}'),
       at: Date.now(),
     }, audit).catch(throwIfConflict)
     return (await getInvoice(orgId, row.id))!
@@ -210,6 +341,7 @@ export function createStore(fb: FoldBase) {
 
   async function finalizeInvoice(orgId: string, ref: string, input: FinalizeInvoiceInput, audit: Audit): Promise<InvoiceDto> {
     const row = await requireRow(orgId, ref)
+    refuseMirror(row, 'finalizing')
     const { invoices, version } = scoped(orgId)
     const expected = await version(row.id) // OCC base — captured before deciding
     if (row.status !== 'draft') throw new StoreError(409, 'not_draft', `Only draft invoices can be finalized (this one is ${row.status})`)
@@ -232,52 +364,103 @@ export function createStore(fb: FoldBase) {
   async function recordPayment(orgId: string, ref: string, input: RecordPaymentInput, audit: Audit): Promise<InvoiceDto> {
     const row = await requireRow(orgId, ref)
     const { invoices, transactions, version, q } = scoped(orgId)
-    // Idempotency: a payment already recorded under this reference is a no-op, so a
-    // client retry (e.g. after a 500) can't double-apply the amount. (Guards the
-    // fully-committed retry case; the OCC below guards concurrent racers.)
-    if (input.reference) {
-      const dup = await q.query<TransactionRow>('transactions', { where: { invoice_id: { eq: row.id }, reference: { eq: input.reference } }, limit: 1 })
-      if (dup.rows[0]) return (await getInvoice(orgId, row.id))!
-    }
-    const expected = await version(row.id) // OCC base — captured before deciding
-    if (row.status === 'draft') throw new StoreError(409, 'not_finalized', 'Finalize the invoice before recording a payment')
-    if (row.status === 'void') throw new StoreError(409, 'voided', 'Cannot pay a voided invoice')
+    const mirrored = sourceOf(row) !== 'local'
+    // A person's hand-entered payment on a Stripe mirror would be a second source of truth: the payment link
+    // (a `payment_id`) is how a Stripe payment reaches its mirror.
+    if (sourceOf(row) === 'stripe' && !input.payment_id) refuseMirror(row, 'recording a payment without a payment_id')
     if (!Number.isInteger(input.amount_cents) || input.amount_cents <= 0) {
       throw new StoreError(400, 'bad_amount', 'amount_cents must be a positive integer')
     }
-    const balance_cents = row.total_cents - row.amount_paid_cents
-    if (balance_cents <= 0) throw new StoreError(409, 'already_paid', 'Invoice is already fully paid')
-    if (input.amount_cents > balance_cents) {
-      throw new StoreError(409, 'overpayment', `Payment exceeds the remaining balance (${balance_cents} cents)`)
+
+    if (input.payment_id) {
+      // The same payment_id twice changes nothing. The transaction of a payment_id has an id made from it, so two racing
+      // calls cannot both write one; and if a call died between its two writes the retry finishes the job.
+      const known = await q.query<TransactionRow>('transactions', { where: { payment_id: { eq: input.payment_id } }, limit: 1 })
+      const found = known.rows[0]
+      if (found && found.invoice_id !== row.id) {
+        throw new StoreError(409, 'payment_id_taken', 'That payment_id is recorded on another invoice')
+      }
+      if (found) return (await healPayment(orgId, row, input, audit))!
+    } else if (input.reference) {
+      // Older callers: a payment already recorded under this reference is a no-op, so a retry can't double-apply it.
+      const dup = await q.query<TransactionRow>('transactions', { where: { invoice_id: { eq: row.id }, reference: { eq: input.reference } }, limit: 1 })
+      if (dup.rows[0]) return (await getInvoice(orgId, row.id))!
+    }
+
+    const expected = await version(row.id) // OCC base — captured before deciding
+    if (row.status === 'draft') throw new StoreError(409, 'not_finalized', 'Finalize the invoice before recording a payment')
+    if (row.status === 'void') throw new StoreError(409, 'voided', 'Cannot pay a voided invoice')
+    // A mirror takes the payment the provider says it took (it may differ from the total: credit, rounding), and is
+    // `paid` already when the provider said so, before its payment is linked.
+    if (!mirrored) {
+      const balance_cents = row.total_cents - row.amount_paid_cents
+      if (balance_cents <= 0) throw new StoreError(409, 'already_paid', 'Invoice is already fully paid')
+      if (input.amount_cents > balance_cents) {
+        throw new StoreError(409, 'overpayment', `Payment exceeds the remaining balance (${balance_cents} cents)`)
+      }
     }
     const amount_paid_cents = row.amount_paid_cents + input.amount_cents
-    const status = amount_paid_cents >= row.total_cents ? 'paid' : 'finalized'
+    const status = (amount_paid_cents >= row.total_cents || (mirrored && row.status === 'paid') ? 'paid' : 'finalized') as 'paid' | 'finalized'
     const now = Date.now()
-    // 1) Update the invoice's cached balance/status (fast reads). OCC at `expected`:
-    //    a concurrent payment that committed first advances the head → this 409s.
-    await invoices.emit(row.id, expected, 'PaymentRecorded', {
+    const txn = {
+      invoice_id: row.id,
+      invoice_number: row.number,
+      customer_id: row.customer_id,
+      customer_name: row.customer_name,
+      kind: 'payment' as const,
+      amount_cents: input.amount_cents,
+      currency: row.currency,
+      method: input.method ?? '',
+      reference: input.reference ?? '',
+      ...(input.payment_id ? { payment_id: input.payment_id } : {}),
+      at: now,
+    }
+    const paymentEvent = {
       amount_cents: input.amount_cents,
       amount_paid_cents,
       status,
       method: input.method ?? '',
       reference: input.reference ?? '',
+      ...(input.payment_id ? { payment_id: input.payment_id } : {}),
       at: now,
-    }, audit).catch(throwIfConflict)
-    // 2) Record the movement in the transaction ledger (its own stream/row).
-    const txnId = TransactionEvents.newId()
-    await transactions.emit(txnId, 0, 'TransactionRecorded', {
-      invoice_id: row.id,
-      invoice_number: row.number,
-      customer_id: row.customer_id,
-      customer_name: row.customer_name,
-      kind: 'payment',
-      amount_cents: input.amount_cents,
-      currency: row.currency,
-      method: input.method ?? '',
-      reference: input.reference ?? '',
-      at: now,
-    }, audit)
+    }
+    if (input.payment_id) {
+      // The ledger first, under an id made from the payment_id: if the invoice write below conflicts or dies, the retry
+      // finds this entry and finishes the job (healPayment) instead of counting the payment twice.
+      await transactions.emit(paymentTxnId(input.payment_id), 0, 'TransactionRecorded', txn, audit).catch((e) => {
+        if (e instanceof FoldBaseError && e.status === 409) return // a racer wrote it first: its call finishes the job
+        throw e
+      })
+      await invoices.emit(row.id, expected, 'PaymentRecorded', paymentEvent, audit).catch(throwIfConflict)
+    } else {
+      // 1) Update the invoice's cached balance/status (fast reads). OCC at `expected`:
+      //    a concurrent payment that committed first advances the head → this 409s.
+      await invoices.emit(row.id, expected, 'PaymentRecorded', paymentEvent, audit).catch(throwIfConflict)
+      // 2) Record the movement in the transaction ledger (its own stream/row).
+      await transactions.emit(TransactionEvents.newId(), 0, 'TransactionRecorded', txn, audit)
+    }
     return (await getInvoice(orgId, row.id))!
+  }
+
+  /**
+   * A payment_id that is already in the ledger. Normally the invoice already counts it and nothing is written; if the
+   * first call died after the ledger write and before the invoice write, the invoice is behind its ledger and this
+   * writes the missing payment event.
+   */
+  async function healPayment(orgId: string, row: InvoiceRow, input: RecordPaymentInput, audit: Audit): Promise<InvoiceDto | null> {
+    const { invoices, version, q } = scoped(orgId)
+    const all = await q.query<TransactionRow>('transactions', { where: { and: [{ invoice_id: { eq: row.id } }, { kind: { eq: 'payment' } }] } as never, limit: 1000 })
+    const ledger = all.rows.reduce((n, t) => n + t.amount_cents, 0)
+    if (row.amount_paid_cents < ledger) {
+      const expected = await version(row.id)
+      const amount_paid_cents = ledger
+      const status = (amount_paid_cents >= row.total_cents || row.status === 'paid' ? 'paid' : 'finalized') as 'paid' | 'finalized'
+      await invoices.emit(row.id, expected, 'PaymentRecorded', {
+        amount_cents: ledger - row.amount_paid_cents, amount_paid_cents, status,
+        method: input.method ?? '', reference: input.reference ?? '', payment_id: input.payment_id as string, at: Date.now(),
+      }, audit).catch(throwIfConflict)
+    }
+    return getInvoice(orgId, row.id)
   }
 
   function toTransaction(r: TransactionRow): TransactionDto {
@@ -292,6 +475,7 @@ export function createStore(fb: FoldBase) {
       currency: r.currency,
       method: r.method === '' ? null : r.method,
       reference: r.reference === '' ? null : r.reference,
+      payment_id: r.payment_id || null,
       created_at: r.created_at,
     }
   }
@@ -310,6 +494,7 @@ export function createStore(fb: FoldBase) {
 
   async function voidInvoice(orgId: string, ref: string, reason: string, audit: Audit): Promise<InvoiceDto> {
     const row = await requireRow(orgId, ref)
+    refuseMirror(row, 'voiding')
     const { invoices, version } = scoped(orgId)
     const expected = await version(row.id) // OCC base — captured before deciding
     if (row.status === 'draft') throw new StoreError(409, 'not_finalized', 'Draft invoices are deleted, not voided')
@@ -322,5 +507,103 @@ export function createStore(fb: FoldBase) {
     return (await getInvoice(orgId, row.id))!
   }
 
-  return { listInvoices, getInvoice, createInvoice, updateInvoice, finalizeInvoice, recordPayment, voidInvoice, listTransactions }
+  /** The stream of a mirror: made from its key, so one (system, external id) is one invoice even when two upserts race. */
+  const mirrorStreamId = (key: string) => `mir-${createHash('sha256').update(key).digest('hex').slice(0, 32)}`
+
+  /**
+   * The provider's document, whole, by (system, external id): creates the invoice, or replaces it. A document older than
+   * the one stored (`provider_updated_at`) is ignored, and one identical to it writes nothing, so a redelivery, and the
+   * same document arriving by two routes, change nothing. A mirror never takes a number. The payment entries are not the
+   * provider's to say: `amount_paid_cents` is carried over from them.
+   */
+  async function mirrorInvoice(orgId: string, input: MirrorInput, audit: Audit): Promise<{ invoice: InvoiceDto; created: boolean; stale?: boolean }> {
+    const { invoices, version } = scoped(orgId)
+    const ref = input.external_ref
+    const key = `${ref.system}:${ref.id}`
+    const id = mirrorStreamId(key)
+    const existing = await rowByRef(orgId, id)
+    if (existing && sourceOf(existing) !== input.source) {
+      throw new StoreError(409, 'source_mismatch', `That document is already mirrored with source ${sourceOf(existing)}`)
+    }
+    if (existing && (existing.provider_updated_at ?? 0) > input.provider_updated_at) {
+      return { invoice: toInvoice(existing), created: false, stale: true }
+    }
+    // the document's own refs replace the one with the same key; refs of other systems stay
+    const others = parseJson<ExternalRef[]>(existing?.external_refs, []).filter((r) => `${r.system}:${r.id}` !== key)
+    const external_refs = [...others, ref].slice(-10)
+    const priced = input.lines.map((l) => ({ description: l.description, quantity: l.quantity, unit_price_cents: l.unit_price_cents, amount_cents: l.amount_cents, product_id: l.product_id ?? null }))
+    const paid_in = existing?.amount_paid_cents ?? 0
+    const status = (input.status === 'void' ? 'void' : input.status === 'paid' || paid_in >= input.total_cents ? 'paid' : 'finalized') as 'void' | 'paid' | 'finalized'
+    const payload = {
+      source: input.source,
+      mirror_key: key,
+      external_refs: JSON.stringify(external_refs),
+      customer_id: input.customer_id,
+      customer_name: input.customer_name,
+      currency: input.currency,
+      lines: JSON.stringify(priced),
+      subtotal_cents: input.subtotal_cents,
+      tax_cents: input.tax_cents,
+      total_cents: input.total_cents,
+      amount_paid_cents: paid_in,
+      status,
+      issued_at: input.issued_at,
+      due_at: input.due_at ?? 0,
+      paid_at: input.paid_at ?? 0,
+      voided_at: input.voided_at ?? 0,
+      provider_updated_at: input.provider_updated_at,
+      metadata: JSON.stringify(checkMetadata(input.metadata ?? {})),
+      short_id: existing?.short_id ?? generateShortId(),
+      created_at: existing?.created_at ?? Date.now(),
+    }
+    if (existing) {
+      const same = (Object.keys(payload) as Array<keyof typeof payload>).every((k) => String((existing as unknown as Record<string, unknown>)[k] ?? '') === String(payload[k]))
+      if (same) return { invoice: toInvoice(existing), created: false }
+    }
+    const expected = existing ? await version(id) : 0
+    try {
+      await invoices.emit(id, expected, 'InvoiceMirrored', { ...payload, at: Date.now() }, audit)
+    } catch (e) {
+      // two upserts of one document raced: the other one created it, so this one is a replace
+      if (!existing && e instanceof FoldBaseError && e.status === 409) return mirrorInvoice(orgId, input, audit)
+      return throwIfConflict(e)
+    }
+    return { invoice: (await getInvoice(orgId, id))!, created: !existing }
+  }
+
+  // What a fiscal state may move to. The tax system answers asynchronously, so a submission can be rejected and sent again;
+  // an accepted one can only be cancelled, and a cancelled one is final.
+  const FISCAL_NEXT: Record<FiscalStatus, FiscalStatus[]> = {
+    not_submitted: ['queued', 'submitted', 'cancelled'],
+    queued: ['submitted', 'rejected', 'not_submitted', 'cancelled'],
+    submitted: ['accepted', 'rejected', 'cancelled'],
+    accepted: ['cancelled'],
+    rejected: ['queued', 'submitted', 'not_submitted', 'cancelled'],
+    cancelled: [],
+  }
+
+  /** Where the invoice stands with a tax system. Not for a draft. Nothing is sent anywhere: this only records. */
+  async function setFiscal(orgId: string, ref: string, input: FiscalInput, audit: Audit): Promise<InvoiceDto> {
+    const row = await requireRow(orgId, ref)
+    const { invoices, version } = scoped(orgId)
+    if (row.status === 'draft') throw new StoreError(409, 'not_finalized', 'A draft has no fiscal state: finalize it first')
+    const expected = await version(row.id)
+    const from = (row.fiscal_status as FiscalStatus | null) ?? 'not_submitted'
+    const next = {
+      status: input.status,
+      system: input.system ?? row.fiscal_system ?? '',
+      external_id: input.external_id ?? row.fiscal_external_id ?? '',
+      message: input.message ?? (input.status === from ? row.fiscal_message ?? '' : ''),
+    }
+    const same = row.fiscal_status === next.status && (row.fiscal_system ?? '') === next.system && (row.fiscal_external_id ?? '') === next.external_id && (row.fiscal_message ?? '') === next.message
+    if (same) return toInvoice(row)
+    if (input.status !== from && !FISCAL_NEXT[from].includes(input.status)) {
+      throw new StoreError(409, 'invalid_fiscal_transition', `Fiscal state cannot go from ${from} to ${input.status}`)
+    }
+    if (input.status === from && from === 'cancelled') throw new StoreError(409, 'invalid_fiscal_transition', 'A cancelled fiscal state is final')
+    await invoices.emit(row.id, expected, 'InvoiceFiscalChanged', { ...next, at: Date.now() }, audit).catch(throwIfConflict)
+    return (await getInvoice(orgId, row.id))!
+  }
+
+  return { listInvoices, getInvoice, createInvoice, updateInvoice, finalizeInvoice, recordPayment, voidInvoice, listTransactions, mirrorInvoice, setFiscal }
 }

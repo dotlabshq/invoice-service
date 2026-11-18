@@ -93,6 +93,44 @@ describe('what goes out', () => {
   })
 })
 
+describe('1.1.0: the list filters, the mirror, the fiscal state', () => {
+  const sent: Array<{ method: string; url: string; body: unknown }> = []
+  const g = (async (url: string, init?: RequestInit) => {
+    sent.push({ method: init?.method ?? 'GET', url: String(url), body: init?.body ? JSON.parse(String(init.body)) : undefined })
+    if (String(url).includes('/mirror')) return new Response(JSON.stringify({ invoice: INVOICE, created: true }))
+    if (init?.method === 'POST') return new Response(JSON.stringify({ invoice: INVOICE }))
+    if (String(url).includes('/fiscal')) return new Response(JSON.stringify({ invoice: { ...INVOICE, fiscal: { status: 'queued' } } }))
+    return new Response(JSON.stringify({ invoices: [INVOICE] }))
+  }) as unknown as typeof fetch
+  const c = () => new InvoiceClient({ base_url: 'http://i.test/api', fetch: g })
+
+  it('list sends every filter, several payment statuses comma-separated', async () => {
+    sent.length = 0
+    await c().list({ status: 'finalized', payment_status: ['unpaid', 'partially_paid'], overdue: true, source: 'stripe', fiscal_status: 'queued', customer_id: 'c1', limit: 5 })
+    const q = new URL(sent[0]!.url).searchParams
+    expect(Object.fromEntries(q)).toEqual({ limit: '5', status: 'finalized', payment_status: 'unpaid,partially_paid', overdue: 'true', source: 'stripe', fiscal_status: 'queued', customer_id: 'c1' })
+    sent.length = 0
+    await c().list({ payment_status: 'paid', overdue: false })
+    expect(Object.fromEntries(new URL(sent[0]!.url).searchParams)).toEqual({ payment_status: 'paid', overdue: 'false' })
+  })
+  it('mirror PUTs the whole document; setFiscal PUTs the state; both read the old names too', async () => {
+    sent.length = 0
+    const doc = { source: 'stripe' as const, external_ref: { system: 'stripe', id: 'in_1' }, customer_id: 'c1', currency: 'USD', lines: [], subtotal_cents: 0, tax_cents: 0, total_cents: 0, status: 'finalized' as const, issued_at: 1, provider_updated_at: 2 }
+    const r = await c().mirror(doc)
+    expect(sent[0]).toEqual({ method: 'PUT', url: 'http://i.test/api/invoices/mirror', body: doc })
+    expect(r.created).toBe(true)
+    expect(r.invoice.totalCents).toBe(1000)
+    const inv = await c().setFiscal('i1', { status: 'queued', system: 'gib' })
+    expect(sent[1]).toEqual({ method: 'PUT', url: 'http://i.test/api/invoices/i1/fiscal', body: { status: 'queued', system: 'gib' } })
+    expect(inv.fiscal?.status).toBe('queued')
+  })
+  it('recordPayment sends payment_id', async () => {
+    sent.length = 0
+    await c().recordPayment('i1', { amount_cents: 5, payment_id: 'pay_1' })
+    expect(sent[0]!.body).toEqual({ amount_cents: 5, payment_id: 'pay_1' })
+  })
+})
+
 describe('the source is snake_case', () => {
   it('compat.ts is the only place the old names live', async () => {
     const { readdirSync, readFileSync } = await import('node:fs')
@@ -100,7 +138,8 @@ describe('the source is snake_case', () => {
     const { fileURLToPath } = await import('node:url')
     const src = resolve(dirname(fileURLToPath(import.meta.url)), '..')
     const OLD = /\.(customerId|customerName|shortId|subtotalCents|totalCents|amountPaidCents|balanceCents|issuedAt|dueAt|createdAt|updatedAt|unitPriceCents|amountCents|productId|invoiceId|invoiceNumber|userId|orgId|baseUrl)\b/
-    for (const f of readdirSync(src).filter((x) => x.endsWith('.ts') && !['compat.ts', 'graphql.ts'].includes(x))) {
+    // cli.ts is left out: `opts.customerId` is the name commander gives `--customer-id`
+    for (const f of readdirSync(src).filter((x) => x.endsWith('.ts') && !['compat.ts', 'graphql.ts', 'cli.ts'].includes(x))) {
       const hits = readFileSync(join(src, f), 'utf8').split('\n').map((l, i) => [i + 1, l] as const).filter(([, l]) => OLD.test(l) && !/deprecated|Deprecated/i.test(l))
       expect(hits, f).toEqual([])
     }

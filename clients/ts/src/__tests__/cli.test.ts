@@ -29,6 +29,24 @@ const DRAFT = {
 const FINAL = { ...DRAFT, number: 1, status: 'finalized', issued_at: 1784200000000 }
 const PAID = { ...FINAL, status: 'paid', amount_paid_cents: 150000, balance_cents: 0 }
 
+describe('dtab invoices (list filters)', () => {
+  it('sends every filter, on the bare command and on ls, and shows the payment column', async () => {
+    let seen = ''
+    server.use(http.get(`${TEST_BASE}/invoices`, ({ request }) => {
+      seen = new URL(request.url).search
+      return HttpResponse.json({ invoices: [{ ...DRAFT, status: 'finalized', payment_status: 'unpaid' }] })
+    }))
+    const r = await run(['invoices', '--payment-status', 'unpaid,partially_paid', '--overdue', '--source', 'stripe', '--fiscal-status', 'queued', '--customer-id', 'cst1', '--status', 'finalized'])
+    expect(r.exitCode).toBe(0)
+    const q = Object.fromEntries(new URLSearchParams(seen))
+    expect(q).toEqual({ status: 'finalized', payment_status: 'unpaid,partially_paid', overdue: 'true', source: 'stripe', fiscal_status: 'queued', customer_id: 'cst1' })
+    expect(r.stdout).toContain('PAYMENT')
+    expect(r.stdout).toContain('unpaid')
+    await run(['invoices', 'ls', '--overdue', '--payment-status', 'paid'])
+    expect(Object.fromEntries(new URLSearchParams(seen))).toEqual({ payment_status: 'paid', overdue: 'true' })
+  })
+})
+
 describe('dtab invoices (list)', () => {
   it('columns incl. NO/STATUS/TOTAL/BALANCE, draft NO shows —', async () => {
     mocks.mockGet('/invoices', { invoices: [DRAFT, FINAL] })

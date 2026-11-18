@@ -26,7 +26,10 @@ export async function registerDefinitions(fb: FoldBase): Promise<void> {
 
 /** A store's refusal becomes its own status and code; anything else is a 500 that says nothing. */
 const onError = (err: Error, c: Context) => {
-  if (err instanceof StoreError) return c.json({ error: err.code, message: err.message }, err.status as never)
+  if (err instanceof StoreError) {
+    const source = (err as { source?: string }).source // a refusal of a mirror names where the document is from
+    return c.json({ error: err.code, message: err.message, ...(source ? { source } : {}) }, err.status as never)
+  }
   const status = (err as { status?: number }).status
   if (typeof status === 'number' && status >= 400 && status < 600) {
     return c.json({ error: (err as { code?: string }).code ?? 'error', message: err.message }, status as never)
@@ -68,7 +71,7 @@ export function createApp(fb: FoldBase, orgBaseUrl: string, customersBaseUrl: st
         // Moves only when the HTTP surface breaks callers, not every release.
         api_version: '1.0',
         openapi_url: '/openapi.yaml',
-        capabilities: ['invoices', 'numbering', 'payments', 'transactions', 'org-scoped', 'permissions'],
+        capabilities: ['invoices', 'numbering', 'payments', 'transactions', 'org-scoped', 'permissions', 'mirror', 'external-refs', 'payment-status', 'fiscal-state'],
       }),
     )
 

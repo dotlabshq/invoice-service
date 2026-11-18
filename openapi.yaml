@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: invoice-service
-  version: "1.0"
+  version: "1.1"
   description: |
     Accounts receivable: what an organization has billed, and what has been paid
     against it.
@@ -22,7 +22,8 @@ info:
     **Who may do what is org-service's to say.** This service registers its
     actions with org-service at boot (the app `invoice`) and every route names
     the one it needs: `invoice.read`, `invoice.write`, `invoice.finalize`,
-    `invoice.record_payment`, `invoice.void`. A credential that only reads
+    `invoice.record_payment`, `invoice.void`, `invoice.mirror`,
+    `invoice.fiscal_update`. A credential that only reads
     (a read-only API token, an agent or key with read access) is refused the
     last four with `403 forbidden` and `permission`. Until the registration has
     succeeded everybody is refused.
@@ -31,6 +32,23 @@ info:
     were camelCase; a request body that still uses them (`customerId`,
     `unitPriceCents`, `productId`, `issuedAt`, `dueAt`, `amountCents`) is read the
     way it was meant, and answers are snake_case only.
+
+    **One record per invoice, whatever its source (1.1.0).** `source` is `local`
+    (made here; every invoice before 1.1.0), `stripe` or `manual`. A `stripe` or
+    `manual` invoice is a **mirror** of a document issued elsewhere: it never takes
+    a number from the organization's own sequence (the provider's number is in
+    `external_refs`), and it is read-only through the API: `PATCH`, `finalize`,
+    `void` and a payment without a `payment_id` answer `409 mirrored` (with
+    `source`). Only `PUT /invoices/mirror` changes it. A payment carries a
+    `payment_id` (the pay record it settles): the same one twice changes nothing.
+    `payment_status` is derived: `unpaid`, `partially_paid`, `paid`, or `not_due`
+    for a draft and a void invoice.
+
+    **Fiscal state (1.1.0).** `fiscal` says where an invoice stands with a tax
+    system. It changes only through `PUT /invoices/{ref}/fiscal`, which needs
+    `invoice.fiscal_update`. This service sends nothing to any tax system: a
+    caller with that permission (the accounting product's e-invoicing extension)
+    says what happened.
 
     **Mounts.** The API is under `/api`; a gateway publishes it at
     `/v1/invoice/...` replacing the `/v1/invoice` prefix by `/api`. `/healthz` is
@@ -76,9 +94,19 @@ paths:
     get:
       tags: [invoices]
       summary: List invoices
-      description: Needs `invoice.read`.
+      description: |
+        Needs `invoice.read`. Every row carries `payment_status`. Filters combine with AND;
+        a value that names nothing is `400`.
       parameters:
         - { name: status, in: query, schema: { $ref: "#/components/schemas/Status" } }
+        - name: payment_status
+          in: query
+          description: One or several, comma-separated.
+          schema: { type: string, example: "unpaid,partially_paid" }
+        - { name: overdue, in: query, description: "true: finalized (owed) with a due date in the past", schema: { type: boolean } }
+        - { name: source, in: query, schema: { $ref: "#/components/schemas/Source" } }
+        - { name: fiscal_status, in: query, schema: { $ref: "#/components/schemas/FiscalStatus" } }
+        - { name: customer_id, in: query, schema: { type: string } }
         - { name: limit, in: query, schema: { type: integer, default: 50, maximum: 500 } }
         - { name: offset, in: query, schema: { type: integer, default: 0 } }
       responses:
@@ -133,6 +161,73 @@ paths:
         "400": { description: Malformed body }
         "502": { description: customers_unavailable }
 
+  /invoices/mirror:
+    put:
+      tags: [invoices]
+      summary: Keep the provider's document as an invoice
+      description: |
+        Needs `invoice.mirror`. The provider's current document, whole (absolute values). Creates the invoice or
+        replaces it, by (system, external id) in `external_ref`: idempotent, and a document older than the stored one
+        (`provider_updated_at`) is ignored (`stale: true`); an identical one writes nothing. A mirror never takes a
+        number. `source: local` is `422`. The payments are not the provider's to say: `amount_paid_cents` follows
+        the payment entries. The customer is resolved against customers-service, as for a draft.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/MirrorInput" }
+      responses:
+        "200":
+          description: The invoice
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  invoice: { $ref: "#/components/schemas/Invoice" }
+                  created: { type: boolean }
+                  stale: { type: boolean }
+        "403": { description: forbidden — `invoice.mirror` is missing }
+        "404": { description: customer_not_found }
+        "409": { description: source_mismatch — that document is mirrored under another source }
+        "422": { description: invalid_source }
+
+  /invoices/{ref}/fiscal:
+    parameters:
+      - { name: ref, in: path, required: true, schema: { type: string } }
+    put:
+      tags: [invoices]
+      summary: Record where the invoice stands with a tax system
+      description: |
+        Needs `invoice.fiscal_update`. Any finalized, paid, void or mirrored invoice; a draft is `409 not_finalized`.
+        Moves along `not_submitted → queued | submitted | cancelled`, `queued → submitted | rejected | not_submitted |
+        cancelled`, `submitted → accepted | rejected | cancelled`, `accepted → cancelled`, `rejected → queued | submitted |
+        not_submitted | cancelled`; `cancelled` is final. Anything else is `409 invalid_fiscal_transition`. The same
+        state again writes nothing. Every change is an event and audited. Nothing is sent to any tax system.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [status]
+              properties:
+                status: { $ref: "#/components/schemas/FiscalStatus" }
+                system: { type: string }
+                external_id: { type: string }
+                message: { type: string }
+      responses:
+        "200":
+          description: The invoice
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  invoice: { $ref: "#/components/schemas/Invoice" }
+        "403": { description: forbidden — `invoice.fiscal_update` is missing }
+        "409": { description: not_finalized, or invalid_fiscal_transition }
+
   /invoices/{ref}:
     parameters:
       - name: ref
@@ -143,7 +238,7 @@ paths:
     get:
       tags: [invoices]
       summary: One invoice
-      description: Needs `invoice.read`.
+      description: Needs `invoice.read`. Unlike the list it includes the invoice's `payments`.
       responses:
         "200":
           description: ok
@@ -180,7 +275,7 @@ paths:
                 properties:
                   invoice: { $ref: "#/components/schemas/Invoice" }
         "404": { description: No such invoice in this org }
-        "409": { description: not_draft }
+        "409": { description: not_draft, or mirrored }
 
   /invoices/{ref}/finalize:
     parameters:
@@ -211,7 +306,7 @@ paths:
                 type: object
                 properties:
                   invoice: { $ref: "#/components/schemas/Invoice" }
-        "409": { description: not_draft }
+        "409": { description: not_draft, or mirrored }
 
   /invoices/{ref}/payments:
     parameters:
@@ -250,6 +345,12 @@ paths:
                 amount_cents: { type: integer, minimum: 1 }
                 method: { type: string }
                 reference: { type: string }
+                payment_id:
+                  type: string
+                  description: |
+                    The pay record this settles. The idempotency key: the same `payment_id` twice answers the invoice
+                    unchanged; on another invoice it is `409 payment_id_taken`. Allowed on a mirror (it is how a Stripe
+                    payment reaches it); without it a payment on a `stripe` invoice is `409 mirrored`.
       responses:
         "200":
           description: Recorded
@@ -322,6 +423,65 @@ components:
       type: string
       enum: [draft, finalized, paid, void]
 
+    Source:
+      type: string
+      enum: [local, stripe, manual]
+
+    PaymentStatus:
+      type: string
+      enum: [unpaid, partially_paid, paid, not_due]
+
+    FiscalStatus:
+      type: string
+      enum: [not_submitted, queued, submitted, accepted, rejected, cancelled]
+
+    ExternalRef:
+      type: object
+      required: [system, id]
+      properties:
+        system: { type: string }
+        id: { type: string }
+        number: { type: string }
+        url: { type: string }
+        pdf_url: { type: string }
+        account_id: { type: string }
+        livemode: { type: boolean }
+
+    Metadata:
+      type: object
+      description: At most 50 keys, snake_case; a string (500 characters at most), number, boolean or null each.
+      additionalProperties: true
+
+    MirrorInput:
+      type: object
+      required: [source, external_ref, customer_id, currency, lines, subtotal_cents, tax_cents, total_cents, status, issued_at, provider_updated_at]
+      properties:
+        source: { type: string, enum: [stripe, manual] }
+        external_ref: { $ref: "#/components/schemas/ExternalRef" }
+        customer_id: { type: string }
+        currency: { type: string }
+        lines:
+          type: array
+          items:
+            type: object
+            required: [description, quantity, unit_price_cents, amount_cents]
+            properties:
+              description: { type: string }
+              quantity: { type: number }
+              unit_price_cents: { type: integer }
+              amount_cents: { type: integer }
+              product_id: { type: string }
+        subtotal_cents: { type: integer }
+        tax_cents: { type: integer }
+        total_cents: { type: integer }
+        status: { type: string, enum: [finalized, paid, void] }
+        issued_at: { type: integer }
+        due_at: { type: integer }
+        paid_at: { type: integer }
+        voided_at: { type: integer }
+        provider_updated_at: { type: integer, description: The provider's own "updated" time; an older document is ignored. }
+        metadata: { $ref: "#/components/schemas/Metadata" }
+
     LineInput:
       type: object
       required: [description, quantity, unit_price_cents]
@@ -340,7 +500,7 @@ components:
 
     Invoice:
       type: object
-      required: [id, short_id, status, currency, customer_id, lines, subtotal_cents, total_cents, amount_paid_cents, balance_cents, created_at, updated_at]
+      required: [id, short_id, status, currency, customer_id, lines, subtotal_cents, total_cents, amount_paid_cents, balance_cents, created_at, updated_at, source, external_refs, metadata, tax_cents, payment_status, fiscal]
       properties:
         id: { type: string }
         short_id: { type: string }
@@ -369,6 +529,34 @@ components:
         due_at: { type: [integer, "null"] }
         created_at: { type: integer }
         updated_at: { type: integer }
+        source: { $ref: "#/components/schemas/Source" }
+        external_refs:
+          type: array
+          maxItems: 10
+          items: { $ref: "#/components/schemas/ExternalRef" }
+        metadata: { $ref: "#/components/schemas/Metadata" }
+        tax_cents: { type: integer }
+        payment_status: { $ref: "#/components/schemas/PaymentStatus" }
+        fiscal:
+          type: [object, "null"]
+          properties:
+            status: { $ref: "#/components/schemas/FiscalStatus" }
+            system: { type: [string, "null"] }
+            external_id: { type: [string, "null"] }
+            message: { type: [string, "null"] }
+            updated_at: { type: integer }
+        payments:
+          type: array
+          description: Only in `GET /invoices/{ref}`.
+          items:
+            type: object
+            properties:
+              payment_id: { type: string }
+              amount_cents: { type: integer }
+              currency: { type: string }
+              method: { type: [string, "null"] }
+              reference: { type: [string, "null"] }
+              paid_at: { type: integer }
 
     Transaction:
       type: object
@@ -384,6 +572,7 @@ components:
         currency: { type: string }
         method: { type: [string, "null"] }
         reference: { type: [string, "null"] }
+        payment_id: { type: [string, "null"] }
         created_at: { type: integer }
 
     ServiceManifest:

@@ -35,8 +35,10 @@ under `/api`.
 
 | Method | Path | Needs |
 |---|---|---|
-| `GET` | `/invoices` | `invoice.read` — list (`?status`, `?limit&offset`) |
-| `GET` | `/invoices/:ref` | `invoice.read` — one invoice (lines, totals, balance) |
+| `GET` | `/invoices` | `invoice.read` — list, every row with its `payment_status` (`?status`, `?payment_status=unpaid,partially_paid`, `?overdue=true`, `?source=`, `?fiscal_status=`, `?customer_id=`, `?limit&offset`; filters combine with AND) |
+| `GET` | `/invoices/:ref` | `invoice.read` — one invoice (lines, totals, balance, `payments`) |
+| `PUT` | `/invoices/mirror` | `invoice.mirror` — keep a provider's document as an invoice (create or replace) |
+| `PUT` | `/invoices/:ref/fiscal` | `invoice.fiscal_update` — record the invoice's state with a tax system |
 | `POST` | `/invoices` | `invoice.write` — create a draft (resolves the customer) |
 | `PATCH` | `/invoices/:ref` | `invoice.write` — edit a draft |
 | `POST` | `/invoices/:ref/finalize` | `invoice.finalize` — assign number + freeze |
@@ -65,6 +67,8 @@ the same person's session, read-only token and agent get different answers.
 | `invoice.finalize` | member | write | issuing a draft (number, frozen) |
 | `invoice.record_payment` | member | write | recording money received |
 | `invoice.void` | member | write | cancelling an issued invoice |
+| `invoice.mirror` | member | write | the mirror upsert (stripe-service, a person's hand-entered documents) |
+| `invoice.fiscal_update` | admin | write | the fiscal state; nobody gets it by being able to write |
 
 A read-only credential (a read-only API token, an agent or key with read access) can read and never write. A service token
 is a plane caller acting as itself (stripe-service records payments this way): it is not asked about, and which services may
@@ -72,6 +76,39 @@ do what is not narrowed yet.
 
 Who is acting is on every event: each emit carries the audit envelope of the request (`auditOf(c, { org_id })`), and the
 event's `actor` is `user:<id>`, `agent:<name>@<handle>`, `machine:<key>@<org>` or `service:<name>`.
+
+## One record per invoice, whatever its source (1.1.0)
+
+`source` is `local` (made here: driptab or a person; every invoice that predates 1.1.0), `stripe`, or `manual` (entered by a
+person from a document issued elsewhere). Every invoice also has `external_refs` (`[{ system, id, number?, url?, pdf_url?,
+account_id?, livemode? }]`, at most 10), `metadata` (at most 50 snake_case keys; a string of at most 500 characters, a number,
+a boolean or null each), `tax_cents`, `fiscal` and a derived `payment_status`.
+
+- **A mirror is the provider's document, not a second issue.** `PUT /invoices/mirror` carries the provider's current document
+  whole and creates or replaces the invoice by `(org, system, external id)`. It never takes a number from the organization's
+  own sequence (the provider's number is in `external_refs`). A document older than the one stored (`provider_updated_at`) is
+  ignored (`stale: true`); an identical one writes nothing; two racing upserts make one invoice (the stream id is made from the
+  key). `source: local` is `422`.
+- **A mirror is read-only through the API.** `PATCH`, `finalize`, `void`, and a payment without a `payment_id` on a `stripe`
+  invoice answer `409 mirrored` (with `source`). Only the mirror upsert changes it. A hand-entered (`manual`) document takes a
+  hand-entered payment.
+- **The payment link has one source: the pay record.** `POST /invoices/:ref/payments` takes `payment_id`, the idempotency key:
+  the same one twice answers the invoice unchanged (it used to count a retried payment twice, whatever the `reference`); on
+  another invoice it is `409 payment_id_taken`. Each payment is one entry of the ledger (`GET /invoices/:ref` lists them as
+  `payments`), and paid status and `amount_paid_cents` follow from them. If a call dies between its two writes the retry
+  finishes it. Allowed on mirrors too: it is how a Stripe payment reaches its mirror, and a mirror takes the amount the
+  provider says (it may differ from the total).
+- **`payment_status`** is `unpaid`, `partially_paid`, `paid`, or `not_due` (a draft and a void invoice). The list shows it on
+  every row and filters by it, by `overdue=true` (finalized, so owed, with a due date in the past), `source`, `fiscal_status`
+  and `customer_id`.
+- **Fiscal state** (`not_submitted`, `queued`, `submitted`, `accepted`, `rejected`, `cancelled`) is changed only through
+  `PUT /invoices/:ref/fiscal`, which needs `invoice.fiscal_update`, on any invoice that is not a draft. Each change is an
+  event and audited; the moves allowed are in `openapi.yaml`. **invoice-service sends nothing to any tax system**: the
+  accounting product's e-invoicing extension calls this API with that permission.
+
+Events: `InvoiceMirrored`, `InvoiceFiscalChanged`; `PaymentRecorded` and `TransactionRecorded` gain `payment_id`;
+`InvoiceDrafted` / `InvoiceUpdated` gain `source` / `metadata`. All additive: old events fold with the new defaults (`local`,
+no refs, `{}`, no tax, no fiscal state). Rolling back to 1.0 leaves mirrors unreadable as invoices, so treat 1.1.0 as one-way.
 
 ## Customers
 

@@ -42,7 +42,7 @@ const NEW_LINES = JSON.stringify([{ description: 'Postgres', quantity: 2, unit_p
 const OLD_DRAFT = (o: Record<string, unknown> = {}) => ({ customerId: 'cus_1', customerName: 'Acme GmbH', currency: 'EUR', lines: OLD_LINES, subtotalCents: 9800, totalCents: 9800, shortId: 'sh0001', at: 5, ...o })
 /** The same as 0.3.0 writes it. */
 const NEW_DRAFT = (o: Record<string, unknown> = {}) => ({ customer_id: 'cus_1', customer_name: 'Acme GmbH', currency: 'EUR', lines: NEW_LINES, subtotal_cents: 9800, total_cents: 9800, short_id: 'sh0002', at: 5, ...o })
-const view = ({ id: _i, short_id: _s, updated_at: _u, ...c }: Record<string, any>) => c
+const view = ({ id: _i, short_id: _s, updated_at: _u, payments: _p, ...c }: Record<string, any>) => c
 const get = async (id: string) => (await json<{ invoice: Record<string, any> }>(await app.get(`/invoices/${id}`))).invoice
 
 describe('every event type folds the same in either spelling', () => {
@@ -184,7 +184,8 @@ describe('the wire is snake_case', () => {
 })
 
 // ── nothing in src still speaks the old names ────────────────────────────────
-// Not read: the GraphQL schema of the client (camelCase is that contract's own) and compat.ts, where the old names are the point.
+// Not read: the GraphQL schema of the client (camelCase is that contract's own), compat.ts, where the old names are the
+// point, and cli.ts, where `opts.customerId` is the name commander gives `--customer-id`.
 
 const here = dirname(fileURLToPath(import.meta.url))
 const walk = (dir: string): string[] =>
@@ -202,7 +203,7 @@ describe('the source is snake_case', () => {
   )
   const files = [
     ...walk(resolve(here, '..')),
-    ...walk(resolve(here, '../../clients/ts/src')).filter((f) => !f.endsWith('graphql.ts') && !f.endsWith('compat.ts')),
+    ...walk(resolve(here, '../../clients/ts/src')).filter((f) => !f.endsWith('graphql.ts') && !f.endsWith('compat.ts') && !f.endsWith('cli.ts')),
   ]
   it.each(files.map((f) => [f.slice(resolve(here, '../..').length + 1), f] as const))('%s', (_n, f) => {
     const hits = readFileSync(f, 'utf8').split('\n').map((l, i) => [i + 1, l] as const).filter(([, l]) => OLDNAMES.test(l) && !/deprecated/i.test(l))

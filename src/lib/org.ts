@@ -38,6 +38,10 @@ export const INVOICE_ACTIONS = {
   'invoice.record_payment': { min_role: 'member', access: 'write' },
   // Cancelling an issued invoice.
   'invoice.void': { min_role: 'member', access: 'write' },
+  // Keeping a copy of a document issued elsewhere (Stripe's invoice, a paper one): the mirror upsert.
+  'invoice.mirror': { min_role: 'member', access: 'write' },
+  // Recording where the invoice stands with a tax system. Its own action: nobody gets it by being able to write.
+  'invoice.fiscal_update': { min_role: 'admin', access: 'write' },
 } as const
 
 export type InvoiceAction = keyof typeof INVOICE_ACTIONS

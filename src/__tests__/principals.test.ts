@@ -55,12 +55,17 @@ const KINDS: Kind[] = [
   { name: 'a credential of another organization', token: () => sign({ sub: 'key-9', type: 'service', kind: 'machine', via: 'key', credential_id: 'key-9', org_id: other, role: 'owner', access: ['read', 'write'] }), allowed: false },
 ]
 
-/** The five write routes, each with what it needs to exist before it is called. */
+/** The write routes, each with what it needs to exist before it is called. */
+const MIRROR = {
+  source: 'stripe', external_ref: { system: 'stripe', id: 'in_1' }, customer_id: 'cus_1', currency: 'EUR', lines: [{ description: 'x', quantity: 1, unit_price_cents: 100, amount_cents: 100 }],
+  subtotal_cents: 100, tax_cents: 0, total_cents: 100, status: 'finalized', issued_at: 1, provider_updated_at: 5,
+}
 const ROUTES: Array<{ name: string; setup: 'none' | 'draft' | 'finalized'; run: (token: string, ref: string) => Promise<Response>; ok: number }> = [
   { name: 'POST /invoices', setup: 'none', ok: 201, run: (t) => call('POST', '/api/invoices', t, { customer_id: 'cus_1', currency: 'EUR', lines: LINES }) },
   { name: 'PATCH /invoices/:ref', setup: 'draft', ok: 200, run: (t, ref) => call('PATCH', `/api/invoices/${ref}`, t, { lines: [{ description: 'x', quantity: 1, unit_price_cents: 100 }] }) },
   { name: 'POST /invoices/:ref/finalize', setup: 'draft', ok: 200, run: (t, ref) => call('POST', `/api/invoices/${ref}/finalize`, t, {}) },
   { name: 'POST /invoices/:ref/payments', setup: 'finalized', ok: 200, run: (t, ref) => call('POST', `/api/invoices/${ref}/payments`, t, { amount_cents: 100 }) },
+  { name: 'PUT /invoices/mirror', setup: 'none', ok: 200, run: (t) => call('PUT', '/api/invoices/mirror', t, MIRROR) },
   { name: 'POST /invoices/:ref/void', setup: 'finalized', ok: 200, run: (t, ref) => call('POST', `/api/invoices/${ref}/void`, t, {}) },
 ]
 
