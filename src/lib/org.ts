@@ -42,6 +42,8 @@ export const INVOICE_ACTIONS = {
   'invoice.mirror': { min_role: 'member', access: 'write' },
   // Recording where the invoice stands with a tax system. Its own action: nobody gets it by being able to write.
   'invoice.fiscal_update': { min_role: 'admin', access: 'write' },
+  // The organization's numbering series. Its own action: it decides what the legal numbers look like from now on.
+  'invoice.configure': { min_role: 'admin', access: 'write' },
 } as const
 
 export type InvoiceAction = keyof typeof INVOICE_ACTIONS

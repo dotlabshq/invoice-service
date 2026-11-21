@@ -76,6 +76,22 @@ The CLI lists with `--payment-status unpaid,partially_paid`, `--overdue`, `--sou
 a PAYMENT column. A mirror (`source: stripe | manual`) is read-only except through `mirror`: `update`, `finalize` and `void`
 throw `InvoiceError` `409 mirrored`.
 
+### 1.2.0: numbering series and external numbers
+
+```ts
+await invoices.getNumbering()   // null (plain 1, 2, 3) or { prefix, digits, yearly, next, next_text, updated_at }
+await invoices.setNumbering({ prefix: 'BSF', digits: 9, yearly: true, next: 148 })   // needs invoice.configure; never renumbers
+await invoices.clearNumbering()
+
+await invoices.create({ customer_id, currency, lines, external_number: 'PORTAL-77' })   // another system's number
+await invoices.finalize(id, { external_number: 'PORTAL-77' })   // it becomes the number; the series does not advance
+await invoices.list({ external_number: 'PORTAL-77' })           // exact
+// invoice.number (the counter), invoice.number_text ('BSF2026000000148'), invoice.external_number
+```
+
+CLI: `invoices numbering`, `invoices numbering set --prefix BSF --digits 9 --yearly --next 148`, `invoices numbering clear`;
+`invoices create|finalize --number <external>`; `invoices --external-number <n>`; the NO column shows the printed number.
+
 ### Deprecated names
 
 Until 0.3.0 the client and the service spoke camelCase. A caller that has not moved (billing-service, stripe-service, apps)
@@ -121,9 +137,11 @@ optional peer.
 | `invoice_list`, `invoice_get`, `invoice_transactions` | read | `invoice.read` |
 | `invoice_create`, `invoice_update` (drafts only) | write | `invoice.write` |
 | `invoice_finalize` (irreversible) | write | `invoice.finalize` |
+| `invoice_numbering` | read | `invoice.read` |
+| `invoice_configure_numbering` | write | `invoice.configure` |
 | `invoice_record_payment` | write | `invoice.record_payment` |
 
-`invoice_list` takes the same filters as the client; `invoice_record_payment` takes `payment_id`. There is no tool for the mirror upsert or the fiscal state: those are for services and for the tax-system extension.
+`invoice_create` and `invoice_finalize` take `external_number`; `invoice_list` takes the same filters as the client (`external_number` too); `invoice_record_payment` takes `payment_id`. There is no tool for the mirror upsert or the fiscal state: those are for services and for the tax-system extension.
 | `invoice_void` (irreversible) | write | `invoice.void` |
 
 A tool is a thin wrapper over the same client, so it can never do what the API would refuse, and `permission` is the name

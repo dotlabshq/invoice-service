@@ -56,8 +56,8 @@ export function makeServiceToken(name = 'svc'): string {
 const BY_ROLE: Record<string, string[]> = {
   viewer: ['invoice.read'],
   member: ['invoice.read', 'invoice.write', 'invoice.finalize', 'invoice.record_payment', 'invoice.void', 'invoice.mirror'],
-  admin: ['invoice.read', 'invoice.write', 'invoice.finalize', 'invoice.record_payment', 'invoice.void', 'invoice.mirror', 'invoice.fiscal_update'],
-  owner: ['invoice.read', 'invoice.write', 'invoice.finalize', 'invoice.record_payment', 'invoice.void', 'invoice.mirror', 'invoice.fiscal_update'],
+  admin: ['invoice.read', 'invoice.write', 'invoice.finalize', 'invoice.record_payment', 'invoice.void', 'invoice.mirror', 'invoice.fiscal_update', 'invoice.configure'],
+  owner: ['invoice.read', 'invoice.write', 'invoice.finalize', 'invoice.record_payment', 'invoice.void', 'invoice.mirror', 'invoice.fiscal_update', 'invoice.configure'],
 }
 
 export interface FakeOrgOptions {
@@ -148,6 +148,7 @@ export async function makeTestApp(fb: TestFoldBase, orgId: string) {
     get: (path: string, o?: Parameters<typeof req>[3]) => req('GET', path, undefined, o),
     post: (path: string, body: unknown, o?: Parameters<typeof req>[3]) => req('POST', path, body, o),
     patch: (path: string, body: unknown, o?: Parameters<typeof req>[3]) => req('PATCH', path, body, o),
+    put: (path: string, body: unknown, o?: Parameters<typeof req>[3]) => req('PUT', path, body, o),
     del: (path: string, o?: Parameters<typeof req>[3]) => req('DELETE', path, undefined, o),
     unauth: (path: string) => app.fetch(new Request(`http://localhost${path}`, { method: 'GET' })),
   }

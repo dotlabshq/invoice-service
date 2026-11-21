@@ -124,6 +124,25 @@ describe('1.1.0: the list filters, the mirror, the fiscal state', () => {
     expect(sent[1]).toEqual({ method: 'PUT', url: 'http://i.test/api/invoices/i1/fiscal', body: { status: 'queued', system: 'gib' } })
     expect(inv.fiscal?.status).toBe('queued')
   })
+  it('numbering: get, set and clear; list filters by external_number', async () => {
+    sent.length = 0
+    const h = (async (url: string, init?: RequestInit) => {
+      sent.push({ method: init?.method ?? 'GET', url: String(url), body: init?.body ? JSON.parse(String(init.body)) : undefined })
+      if (init?.method === 'DELETE') return new Response(JSON.stringify({ numbering: null }))
+      return new Response(JSON.stringify({ numbering: { prefix: 'BSF', digits: 9, yearly: true, next: 148, next_text: 'BSF2026000000148', updated_at: 1 }, invoices: [] }))
+    }) as unknown as typeof fetch
+    const cl = new InvoiceClient({ base_url: 'http://i.test/api', fetch: h })
+    expect((await cl.getNumbering())?.next_text).toBe('BSF2026000000148')
+    await cl.setNumbering({ prefix: 'BSF', digits: 9, yearly: true, next: 148 })
+    await cl.clearNumbering()
+    await cl.list({ external_number: 'X-1' })
+    expect(sent.map((s) => [s.method, s.url.replace('http://i.test/api', ''), s.body])).toEqual([
+      ['GET', '/settings/numbering', undefined],
+      ['PUT', '/settings/numbering', { prefix: 'BSF', digits: 9, yearly: true, next: 148 }],
+      ['DELETE', '/settings/numbering', undefined],
+      ['GET', '/invoices?external_number=X-1', undefined],
+    ])
+  })
   it('recordPayment sends payment_id', async () => {
     sent.length = 0
     await c().recordPayment('i1', { amount_cents: 5, payment_id: 'pay_1' })

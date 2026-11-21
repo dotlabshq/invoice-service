@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: invoice-service
-  version: "1.1"
+  version: "1.2"
   description: |
     Accounts receivable: what an organization has billed, and what has been paid
     against it.
@@ -23,7 +23,7 @@ info:
     actions with org-service at boot (the app `invoice`) and every route names
     the one it needs: `invoice.read`, `invoice.write`, `invoice.finalize`,
     `invoice.record_payment`, `invoice.void`, `invoice.mirror`,
-    `invoice.fiscal_update`. A credential that only reads
+    `invoice.fiscal_update`, `invoice.configure`. A credential that only reads
     (a read-only API token, an agent or key with read access) is refused the
     last four with `403 forbidden` and `permission`. Until the registration has
     succeeded everybody is refused.
@@ -43,6 +43,18 @@ info:
     `payment_id` (the pay record it settles): the same one twice changes nothing.
     `payment_status` is derived: `unpaid`, `partially_paid`, `paid`, or `not_due`
     for a draft and a void invoice.
+
+    **Numbers (1.2.0).** An organization may set a numbering series
+    (`PUT /settings/numbering`, `invoice.configure`): a prefix of 3 uppercase
+    letters or digits, the issue year, then a counter zero-padded to `digits` —
+    `BSF2026000000148` for prefix BSF, 9 digits. `yearly` restarts the counter each
+    calendar year; `next` continues an existing series. Without a series invoices
+    are numbered 1, 2, 3. `number` is the counter, `number_text` the number as
+    printed. A finalized invoice is never renumbered. Numbers are gap-free and
+    race-free: two finalizes at once never share one and a failed finalize does not
+    burn one. An invoice may carry an `external_number` (another system's, up to 64
+    characters, unique among the organization's non-void invoices): then it IS the
+    invoice's number and the series does not advance.
 
     **Fiscal state (1.1.0).** `fiscal` says where an invoice stands with a tax
     system. It changes only through `PUT /invoices/{ref}/fiscal`, which needs
@@ -65,6 +77,7 @@ tags:
   - name: discovery
   - name: invoices
   - name: transactions
+  - name: settings
 
 security:
   - bearer: []
@@ -107,6 +120,7 @@ paths:
         - { name: source, in: query, schema: { $ref: "#/components/schemas/Source" } }
         - { name: fiscal_status, in: query, schema: { $ref: "#/components/schemas/FiscalStatus" } }
         - { name: customer_id, in: query, schema: { type: string } }
+        - { name: external_number, in: query, description: Exact., schema: { type: string } }
         - { name: limit, in: query, schema: { type: integer, default: 50, maximum: 500 } }
         - { name: offset, in: query, schema: { type: integer, default: 0 } }
       responses:
@@ -141,6 +155,7 @@ paths:
               type: object
               required: [customer_id, currency, lines]
               properties:
+                external_number: { type: string, maxLength: 64, description: Another system's number for this invoice. It keeps it and takes none from the series at finalize. `409 external_number_taken`. }
                 customer_id: { type: string }
                 currency: { type: string, minLength: 3, maxLength: 3 }
                 lines:
@@ -160,6 +175,58 @@ paths:
         "404": { description: customer_not_found }
         "400": { description: Malformed body }
         "502": { description: customers_unavailable }
+
+  /settings/numbering:
+    get:
+      tags: [settings]
+      summary: The numbering series
+      description: Needs `invoice.read`. `numbering` is null while the organization has no series.
+      responses:
+        "200":
+          description: The series
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  numbering: { oneOf: [{ $ref: "#/components/schemas/Numbering" }, { type: "null" }] }
+    put:
+      tags: [settings]
+      summary: Set the numbering series
+      description: |
+        Needs `invoice.configure`. Never renumbers a finalized invoice; it decides the numbers still to come. A different
+        prefix is a different series and starts at `next` (default 1); the same series cannot be moved back onto numbers it has
+        issued (`409 next_behind`). `next` is this year's counter when `yearly`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [prefix, digits, yearly]
+              properties:
+                prefix: { type: string, pattern: "^[A-Z0-9]{3}$" }
+                digits: { type: integer, minimum: 1, maximum: 12 }
+                yearly: { type: boolean }
+                next: { type: integer, minimum: 1 }
+      responses:
+        "200":
+          description: The series
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  numbering: { $ref: "#/components/schemas/Numbering" }
+        "400": { description: bad_numbering }
+        "403": { description: forbidden — `invoice.configure` is missing }
+        "409": { description: next_behind }
+    delete:
+      tags: [settings]
+      summary: Back to 1, 2, 3
+      description: Needs `invoice.configure`. What is finalized from now on is numbered plainly again; nothing finalized changes.
+      responses:
+        "200": { description: "`{ numbering: null }`" }
 
   /invoices/mirror:
     put:
@@ -261,6 +328,7 @@ paths:
               type: object
               properties:
                 customer_id: { type: string }
+                external_number: { type: [string, "null"], maxLength: 64, description: Sets, changes or (null) clears the external number of a draft. }
                 lines:
                   type: array
                   minItems: 1
@@ -297,6 +365,7 @@ paths:
               properties:
                 issued_at: { type: integer }
                 due_at: { type: integer }
+                external_number: { type: string, maxLength: 64, description: "Another system's number. Then it is the invoice's number and the series does not advance. `409 external_number_set` if the invoice already has another." }
       responses:
         "200":
           description: Finalized
@@ -506,7 +575,11 @@ components:
         short_id: { type: string }
         number:
           type: [integer, "null"]
-          description: Null until finalized. Consecutive, per organization.
+          description: The series' counter. Null until finalized, and null when the number is the external one. Consecutive within a series.
+        number_text:
+          type: [string, "null"]
+          description: The number as printed (`BSF2026000000148`, `7`, or the external number). Null until finalized.
+        external_number: { type: [string, "null"], maxLength: 64 }
         status: { $ref: "#/components/schemas/Status" }
         customer_id: { type: string }
         customer_name:
@@ -557,6 +630,16 @@ components:
               method: { type: [string, "null"] }
               reference: { type: [string, "null"] }
               paid_at: { type: integer }
+
+    Numbering:
+      type: object
+      properties:
+        prefix: { type: string }
+        digits: { type: integer }
+        yearly: { type: boolean }
+        next: { type: integer, description: The counter the next invoice finalized now would get. }
+        next_text: { type: string, description: What it would read, for the current year. }
+        updated_at: { type: integer }
 
     Transaction:
       type: object

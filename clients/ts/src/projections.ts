@@ -25,6 +25,7 @@ export const readInvoices = defineProjection('invoices', InvoiceEvents, (on) => 
     short_id: e.short_id,
     source: e.source ?? null,
     metadata: e.metadata ?? null,
+    external_number: e.external_number ?? null,
     created_at: e.at,
   })),
   InvoiceUpdated: on.InvoiceUpdated.upsert((e) => ({
@@ -34,6 +35,7 @@ export const readInvoices = defineProjection('invoices', InvoiceEvents, (on) => 
     subtotal_cents: e.subtotal_cents,
     total_cents: e.total_cents,
     metadata: e.metadata ?? null,
+    external_number: e.external_number ?? null,
   })),
   InvoiceFinalized: on.InvoiceFinalized.upsert((e) => ({
     number: e.number,
@@ -43,6 +45,9 @@ export const readInvoices = defineProjection('invoices', InvoiceEvents, (on) => 
     total_cents: e.total_cents,
     issued_at: e.issued_at,
     due_at: e.due_at,
+    number_text: e.number_text ?? null,
+    series_key: e.series_key ?? null,
+    external_number: e.external_number ?? null,
   })),
   PaymentRecorded: on.PaymentRecorded.upsert((e) => ({
     amount_paid_cents: e.amount_paid_cents,

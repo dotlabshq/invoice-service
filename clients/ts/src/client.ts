@@ -5,6 +5,8 @@ import type {
   MirrorInvoiceInput,
   MirrorResult,
   FiscalInput,
+  Numbering,
+  NumberingInput,
   Transaction,
   CreateInvoiceInput,
   UpdateInvoiceInput,
@@ -29,6 +31,8 @@ export type {
   Metadata,
   MirrorInvoiceInput,
   MirrorResult,
+  Numbering,
+  NumberingInput,
   PaymentStatus,
   InvoiceLineDeprecated,
   TransactionDeprecated,
@@ -153,6 +157,7 @@ export class InvoiceClient {
     if (opts.source) q.set('source', opts.source)
     if (opts.fiscal_status) q.set('fiscal_status', opts.fiscal_status)
     if (opts.customer_id) q.set('customer_id', opts.customer_id)
+    if (opts.external_number) q.set('external_number', opts.external_number)
     const qs = q.toString()
     const { invoices } = await this.api<{ invoices: Invoice[] }>('GET', `/invoices${qs ? `?${qs}` : ''}`)
     return invoices.map(oldNamesOnInvoice)
@@ -176,6 +181,18 @@ export class InvoiceClient {
   async mirror(input: MirrorInvoiceInput): Promise<MirrorResult> {
     const r = await this.api<MirrorResult>('PUT', '/invoices/mirror', input)
     return { ...r, invoice: oldNamesOnInvoice(r.invoice) }
+  }
+  /** The organization's numbering series; `null` while it has none (invoices are numbered 1, 2, 3). */
+  async getNumbering(): Promise<Numbering | null> {
+    return (await this.api<{ numbering: Numbering | null }>('GET', '/settings/numbering')).numbering
+  }
+  /** Set the series (`BSF` + issue year + a counter of `digits`). Needs `invoice.configure`. Never renumbers a finalized invoice. */
+  async setNumbering(input: NumberingInput): Promise<Numbering> {
+    return (await this.api<{ numbering: Numbering }>('PUT', '/settings/numbering', input)).numbering
+  }
+  /** Back to 1, 2, 3 for what is finalized from now on. Needs `invoice.configure`. */
+  async clearNumbering(): Promise<void> {
+    await this.api('DELETE', '/settings/numbering')
   }
   /** Record where the invoice stands with a tax system. Needs `invoice.fiscal_update`; nothing is sent to any tax system. */
   async setFiscal(ref: string, input: FiscalInput): Promise<Invoice> {

@@ -33,6 +33,10 @@ export interface InvoiceRow {
   fiscal_external_id: string | null
   fiscal_message: string | null
   fiscal_updated_at: number | null
+  // 1.2.0
+  number_text: string | null
+  series_key: string | null
+  external_number: string | null
 }
 
 // ── REST DTOs (snake_case, as every service in the realm speaks: ADR-0003) ───
@@ -125,6 +129,13 @@ export interface InvoiceDto {
   tax_cents: number
   payment_status: PaymentStatus
   fiscal: Fiscal | null
+  /**
+   * The number as printed: `BSF2026000000148` in a series, `7` without one, the external number when the invoice has one.
+   * `null` while a draft. `number` is the series' counter (`null` when the number is the external one).
+   */
+  number_text: string | null
+  /** A number given by another system (an e-Fatura portal, say), up to 64 characters. Unique among non-void invoices. */
+  external_number: string | null
   /** Only `GET /invoices/:ref` includes the payments. */
   payments?: InvoicePayment[]
 }
@@ -174,6 +185,8 @@ export interface CreateInvoiceInput {
   currency: string
   lines: InvoiceLineInput[]
   metadata?: Metadata
+  /** A number from another system; the invoice keeps it and takes none from the series at finalize. */
+  external_number?: string
   /** @deprecated Send `customer_id`. */
   customerId?: string
 }
@@ -183,6 +196,8 @@ export interface UpdateInvoiceInput {
   lines?: InvoiceLineInput[]
   /** Replaces the invoice's metadata. */
   metadata?: Metadata
+  /** Sets (or, with null, clears) the external number of a draft. */
+  external_number?: string | null
   /** @deprecated Send `customer_id`. */
   customerId?: string
 }
@@ -192,6 +207,8 @@ export interface FinalizeInvoiceInput {
   issued_at?: number
   /** Epoch millis; 0/omitted = no due date. */
   due_at?: number
+  /** The number another system gave it. Then it is the invoice's number and the series does not advance. */
+  external_number?: string
   /** @deprecated Send `issued_at`. */
   issuedAt?: number
   /** @deprecated Send `due_at`. */
@@ -219,6 +236,8 @@ export interface ListInvoicesOptions {
   source?: InvoiceSource
   fiscal_status?: FiscalStatus
   customer_id?: string
+  /** Exact. */
+  external_number?: string
 }
 
 /** The provider's whole document, for `PUT /invoices/mirror`. */
@@ -247,6 +266,29 @@ export interface MirrorResult {
   created: boolean
   /** True when the document was older than the one stored and was ignored. */
   stale?: boolean
+}
+
+/** An organization's numbering series. `number_text` is `${prefix}${issue year}${counter, zero-padded to digits}`. */
+export interface Numbering {
+  prefix: string
+  digits: number
+  yearly: boolean
+  /** The counter the next invoice finalized now would get. */
+  next: number
+  /** What that number would read, for the current year. */
+  next_text: string
+  updated_at: number
+}
+
+export interface NumberingInput {
+  /** 3 uppercase letters or digits. */
+  prefix: string
+  /** 1 to 12; 9 for e-Fatura. */
+  digits: number
+  /** true: the counter restarts each calendar year (of the issue date). */
+  yearly: boolean
+  /** The counter to continue from (this year's, when yearly). Omitted: the series continues where it is. It can only go forward. */
+  next?: number
 }
 
 export interface FiscalInput {

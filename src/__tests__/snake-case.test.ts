@@ -80,7 +80,7 @@ describe('every event type folds the same in either spelling', () => {
     await append(b, 1, 'InvoiceFinalized', { number: 2, lines: NEW_LINES, subtotal_cents: 9800, total_cents: 9800, issued_at: 10, due_at: 20, at: 10 })
     const ra = await get(a), rb = await get(b)
     expect(ra).toMatchObject({ number: 1, status: 'finalized', issued_at: 10, due_at: 20, total_cents: 9800 })
-    expect(view({ ...ra, number: 0 })).toEqual(view({ ...rb, number: 0 }))
+    expect(view({ ...ra, number: 0, number_text: '' })).toEqual(view({ ...rb, number: 0, number_text: '' }))
   })
 
   it('PaymentRecorded and InvoiceVoided: the running total and the status', async () => {
@@ -118,7 +118,7 @@ describe('the service carries on from an old-shaped invoice', () => {
     expect(fin.status).toBe(200)
     const stored = (await raw().readStream(id) as unknown as Array<{ type: string; payload: Record<string, any> }>).at(-1)!
     expect(stored.type).toBe('InvoiceFinalized')
-    expect(Object.keys(stored.payload).sort()).toEqual(['at', 'due_at', 'issued_at', 'lines', 'number', 'subtotal_cents', 'total_cents'])
+    expect(Object.keys(stored.payload).sort()).toEqual(['at', 'due_at', 'external_number', 'issued_at', 'lines', 'number', 'number_text', 'series_key', 'subtotal_cents', 'total_cents'])
     expect(JSON.parse(stored.payload['lines'])).toEqual(JSON.parse(NEW_LINES))
     const paid = await app.post(`/invoices/${id}/payments`, { amount_cents: 9800, method: 'bank' })
     expect(paid.status).toBe(200)

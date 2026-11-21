@@ -40,6 +40,7 @@ export const InvoiceEvents = defineAggregate('invoice', {
     // 1.1.0. Absent from older events: the read model holds NULL, and the service reads that as `local` and `{}`.
     source: z.string().optional(),
     metadata: z.string().optional(), // JSON object, serialized
+    external_number: z.string().optional(), // 1.2.0: a number given by another system ('' = none)
     at: z.number().int(),
   }),
   // Draft edited (customer / lines). Only valid while status = draft.
@@ -50,6 +51,7 @@ export const InvoiceEvents = defineAggregate('invoice', {
     subtotal_cents: z.number().int(),
     total_cents: z.number().int(),
     metadata: z.string().optional(), // 1.1.0
+    external_number: z.string().optional(), // 1.2.0
     at: z.number().int(),
   }),
   // Finalize: assign the per-org number, freeze lines + totals, set issue/due.
@@ -60,6 +62,11 @@ export const InvoiceEvents = defineAggregate('invoice', {
     total_cents: z.number().int(),
     issued_at: z.number().int(),
     due_at: z.number().int(), // 0 = no due date
+    // 1.2.0. `number` is the counter of the series (0 when the number is the external one); `number_text` is the number as
+    // printed (`BSF2026000000148`, `7`, or the external number); `series_key` says which counter `number` belongs to.
+    number_text: z.string().optional(),
+    series_key: z.string().optional(),
+    external_number: z.string().optional(),
     at: z.number().int(),
   }),
   // A payment applied to a finalized invoice. `amount_paid_cents` is the new running
@@ -111,6 +118,26 @@ export const InvoiceEvents = defineAggregate('invoice', {
     message: z.string(),
     at: z.number().int(),
   }),
+})
+
+/**
+ * 1.2.0. An organization's numbering series, and the claims that keep numbers unique. One aggregate, many streams:
+ * `numbering-settings` holds the series; one stream per (series key, counter) serializes who takes that number; one per
+ * external number serializes who holds it.
+ */
+export const NumberingEvents = defineAggregate('numbering', {
+  NumberingConfigured: z.object({
+    prefix: z.string(), // 3 characters, A-Z 0-9
+    digits: z.number().int(),
+    yearly: z.boolean(),
+    next: z.number().int(), // the counter `next_key` starts from
+    next_key: z.string(), // the series key `next` applies to (prefix + year when yearly)
+    at: z.number().int(),
+  }),
+  NumberingCleared: z.object({ at: z.number().int() }),
+  NumberClaimed: z.object({ invoice_id: z.string().min(1), series_key: z.string(), number: z.number().int(), at: z.number().int() }),
+  NumberReleased: z.object({ invoice_id: z.string().min(1), at: z.number().int() }),
+  ExternalNumberClaimed: z.object({ external_number: z.string().min(1), invoice_id: z.string().min(1), at: z.number().int() }),
 })
 
 export const FISCAL_STATUSES = ['not_submitted', 'queued', 'submitted', 'accepted', 'rejected', 'cancelled'] as const

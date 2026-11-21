@@ -442,3 +442,35 @@ describe('7. 1.1.0: a mirror, a payment_id, the list\'s filters and the fiscal s
     expect((fiscal as any).metadata.audit).toMatchObject({ via: 'token', org_id: A.id })
   })
 })
+
+describe('8. 1.2.0: the numbering series and the external number, through the real exchange', () => {
+  it('an admin\'s write token sets the series, a member\'s cannot, and finalize numbers by it; an external number is unique', async () => {
+    const adminTok = (await iam('POST', '/tokens', { token: P.dan.session, body: { name: 'dan-num', type: 'user', scopes: ['read', 'write'] } })).body['secret'] as string
+    const memberTok = (await iam('POST', '/orgs/acme/keys', { token: P.dan.session, body: { name: 'num-member', role: 'member', access: 'write' } })).body['secret'] as string
+    const refused = await inv('PUT', '/settings/numbering', { token: memberTok, org: 'acme', body: { prefix: 'BSF', digits: 9, yearly: true, next: 148 } })
+    expect(refused.status).toBe(403)
+    expect(refused.body).toMatchObject({ permission: 'invoice.configure' })
+    expect((await inv('GET', '/settings/numbering', { token: memberTok, org: 'acme' })).body['numbering']).toBeNull()
+
+    const set = await inv('PUT', '/settings/numbering', { token: adminTok, org: 'acme', body: { prefix: 'BSF', digits: 9, yearly: true, next: 148 } })
+    expect(set.status).toBe(200)
+    expect(set.body['numbering']).toMatchObject({ prefix: 'BSF', digits: 9, yearly: true, next: 148 })
+    const ev = (await rawFor(A.id).readStream('numbering-settings')) as unknown as Array<{ actor: string; metadata: { audit: Record<string, unknown> } }>
+    expect(ev[0]!.actor).toBe(`user:${P.dan.id}`)
+    expect(ev[0]!.metadata.audit).toMatchObject({ via: 'token', org_id: A.id })
+
+    const issue = async (body: unknown = {}) => {
+      const d = await inv('POST', '/invoices', { token: memberTok, org: 'acme', body: { customer_id: acme, currency: 'EUR', lines: LINES } })
+      return (await inv('POST', `/invoices/${d.body['invoice'].id}/finalize`, { token: memberTok, org: 'acme', body: { issued_at: Date.UTC(2026, 5, 1), ...(body as object) } })).body['invoice']
+    }
+    expect((await issue()).number_text).toBe('BSF2026000000148')
+    expect((await issue()).number_text).toBe('BSF2026000000149')
+    const ext = await issue({ external_number: 'PORTAL-9' })
+    expect(ext).toMatchObject({ number: null, number_text: 'PORTAL-9', external_number: 'PORTAL-9' })
+    const dup = await inv('POST', '/invoices', { token: memberTok, org: 'acme', body: { customer_id: acme, currency: 'EUR', lines: LINES, external_number: 'PORTAL-9' } })
+    expect(dup.status).toBe(409)
+    expect(dup.body['error']).toBe('external_number_taken')
+    expect((await inv('GET', '/invoices?external_number=PORTAL-9', { token: memberTok, org: 'acme' })).body['invoices']).toHaveLength(1)
+    expect((await issue()).number_text).toBe('BSF2026000000150') // the external number did not advance the series
+  })
+})

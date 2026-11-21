@@ -35,8 +35,9 @@ under `/api`.
 
 | Method | Path | Needs |
 |---|---|---|
-| `GET` | `/invoices` | `invoice.read` — list, every row with its `payment_status` (`?status`, `?payment_status=unpaid,partially_paid`, `?overdue=true`, `?source=`, `?fiscal_status=`, `?customer_id=`, `?limit&offset`; filters combine with AND) |
+| `GET` | `/invoices` | `invoice.read` — list, every row with its `payment_status` (`?status`, `?payment_status=unpaid,partially_paid`, `?overdue=true`, `?source=`, `?fiscal_status=`, `?customer_id=`, `?external_number=`, `?limit&offset`; filters combine with AND) |
 | `GET` | `/invoices/:ref` | `invoice.read` — one invoice (lines, totals, balance, `payments`) |
+| `GET` `PUT` `DELETE` | `/settings/numbering` | `invoice.read` / `invoice.configure` — the numbering series |
 | `PUT` | `/invoices/mirror` | `invoice.mirror` — keep a provider's document as an invoice (create or replace) |
 | `PUT` | `/invoices/:ref/fiscal` | `invoice.fiscal_update` — record the invoice's state with a tax system |
 | `POST` | `/invoices` | `invoice.write` — create a draft (resolves the customer) |
@@ -69,6 +70,7 @@ the same person's session, read-only token and agent get different answers.
 | `invoice.void` | member | write | cancelling an issued invoice |
 | `invoice.mirror` | member | write | the mirror upsert (stripe-service, a person's hand-entered documents) |
 | `invoice.fiscal_update` | admin | write | the fiscal state; nobody gets it by being able to write |
+| `invoice.configure` | admin | write | the numbering series |
 
 A read-only credential (a read-only API token, an agent or key with read access) can read and never write. A service token
 is a plane caller acting as itself (stripe-service records payments this way): it is not asked about, and which services may
@@ -109,6 +111,32 @@ a boolean or null each), `tax_cents`, `fiscal` and a derived `payment_status`.
 Events: `InvoiceMirrored`, `InvoiceFiscalChanged`; `PaymentRecorded` and `TransactionRecorded` gain `payment_id`;
 `InvoiceDrafted` / `InvoiceUpdated` gain `source` / `metadata`. All additive: old events fold with the new defaults (`local`,
 no refs, `{}`, no tax, no fiscal state). Rolling back to 1.0 leaves mirrors unreadable as invoices, so treat 1.1.0 as one-way.
+
+## Numbers (1.2.0)
+
+- **A series per organization**, set with `PUT /settings/numbering` (`invoice.configure`): `{ prefix, digits, yearly, next }`. A
+  number reads `PREFIX` (3 uppercase letters or digits) + the **issue year** (4 digits) + the counter zero-padded to `digits`:
+  prefix `BSF`, 9 digits, counter 148 → `BSF2026000000148` (the e-Fatura shape). `yearly: true` restarts the counter each
+  calendar year of the issue date; `next` continues an existing series (this year's counter, when yearly) and can only go
+  forward (`409 next_behind`). `GET` shows it with `next` and `next_text` (what the next invoice would read); `DELETE` goes back to
+  plain 1, 2, 3. An organization without a series keeps today's numbering. A different prefix is a different series with its own
+  counter. **Changing the series never renumbers a finalized invoice**; it only decides what comes next.
+- Every invoice answers `number` (the counter; `null` for a draft and for an invoice whose number is external) and `number_text`
+  (the number as printed). For plain numbering they read `7` and `"7"`.
+- **`external_number`** (up to 64 characters, no stray spaces) is a number another system gave a *local* invoice (an e-Fatura
+  portal's): set on create, on a draft's `PATCH` (`null` clears), or at finalize; shown in every answer; `GET /invoices?external_number=`
+  is exact. It is **unique among the organization's non-void invoices** (`409 external_number_taken`; a void invoice lets go of it).
+  **When an invoice has one at finalize, that is its number and the series does not advance**, so the two cannot disagree
+  (`number: null`, `number_text` = the external number). A finalize that names a different one than the draft has is
+  `409 external_number_set`. Mirrors keep their `external_refs` as they are.
+- **Gap-free and race-free.** The next counter is read from what has been finalized, and two finalizes that pick the same counter
+  are told apart by a claim: a stream of its own written at expected version, so only one wins and the other looks again. A claim
+  is given back when its finalize fails (a concurrent finalize of the same invoice, say), so a failed finalize does not burn a
+  number. What can still leave a gap: **nothing reachable through the API**. A process that dies between taking a number and
+  writing the finalize leaves a claim that expires after 10 seconds; until then other finalizes wait for it, afterwards one takes
+  the number over, so even that opens no gap (the counter is always recomputed from the finalized invoices). A *void* invoice keeps
+  its number (it was issued) and the series does not reuse it, which is what a legal sequence wants. Tests hammer concurrent finalizes.
+  The series' `digits` bound the counter: past them a finalize is `409 series_exhausted`.
 
 ## Customers
 

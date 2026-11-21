@@ -2,6 +2,31 @@
 
 invoice-service and `@baseworks/invoice` are versioned together.
 
+## 1.2.0
+
+From tallyroll's first real use (request 2026-11-21, item 1): an organization continues an existing e-Fatura series. Additive.
+
+- **Numbering series** per organization: `GET/PUT/DELETE /settings/numbering` (`invoice.read` / new `invoice.configure`, admin),
+  `{ prefix, digits, yearly, next }`; a number is prefix (3 uppercase letters or digits) + issue year + counter zero-padded to
+  `digits` (`BSF2026000000148`). `yearly` restarts the counter each calendar year; `next` continues a series and only goes
+  forward. Without a series: 1, 2, 3 as before. Changing the series never renumbers a finalized invoice.
+- **Gap-free and race-free numbers.** The `nextNumber` race is closed: a claim stream per (series, counter), written at expected
+  version, serializes finalizes; a failed finalize gives its number back; a crashed claim expires after 10 s. Tests hammer
+  concurrent finalizes.
+- **`external_number`** (≤64 chars) on a local invoice: on create, on a draft's patch, or at finalize; in every answer;
+  `GET /invoices?external_number=` exact; unique among non-void invoices (`409 external_number_taken`). Given, it IS the number
+  and the series does not advance.
+- Every invoice answers `number_text` (the number as printed) next to `number` (the counter). `number` is `null` for an invoice
+  with an external number.
+- Client: `getNumbering()`, `setNumbering()`, `clearNumbering()`, `external_number` on create/finalize/list; CLI `numbering`,
+  `numbering set|clear`, `--number`, `--external-number`; MCP `invoice_numbering`, `invoice_configure_numbering`, `external_number`
+  on `invoice_create`/`invoice_finalize`/`invoice_list`.
+- Events: `InvoiceFinalized` gains `number_text`, `series_key`, `external_number`; `InvoiceDrafted`/`InvoiceUpdated` gain
+  `external_number`; new `numbering` aggregate (`NumberingConfigured`, `NumberingCleared`, `NumberClaimed`, `NumberReleased`,
+  `ExternalNumberClaimed`). Old events fold with the new defaults.
+- Verified, not changed: VAT on a subscription invoice that billing raises (see `src/__tests__/tax-behaviour.test.ts`): plans carry
+  no tax, the invoice total is the plan price with `tax_cents: 0`.
+
 ## 1.1.0
 
 One invoice record for every source, and invoices tied to payments (clave #188). All additive: no caller changes, no event

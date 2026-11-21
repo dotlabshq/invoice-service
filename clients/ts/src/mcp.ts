@@ -38,7 +38,7 @@ export function invoiceTools(): McpTool<InvoiceMcpClients>[] {
       description:
         'Lists the organization\'s invoices, newest first. Narrow with `status`: draft (being prepared, no number yet), finalized (issued, owed), paid or void. ' +
         'Each invoice has its totals, the amount paid, the `balance_cents` still owed and a `payment_status` (unpaid, partially_paid, paid; not_due for a draft or void invoice), so the answer to "what is unpaid" is one call: ' +
-        'filter with `payment_status`, `overdue`, `source`, `fiscal_status` and `customer_id`; filters combine. Money is integer cents. Returns `{ invoices }`. Read only.',
+        'filter with `payment_status`, `overdue`, `source`, `fiscal_status`, `customer_id` and `external_number` (exact: find the invoice a number belongs to); filters combine. Money is integer cents. Returns `{ invoices }`. Read only.',
       input: z.object({
         status: z.enum(['draft', 'finalized', 'paid', 'void']).optional().describe('Only invoices in this status.'),
         payment_status: z.array(z.enum(['unpaid', 'partially_paid', 'paid', 'not_due'])).min(1).optional().describe('Only invoices in one of these payment states. `unpaid` and `partially_paid` are what is still owed; `not_due` is a draft or void invoice.'),
@@ -46,17 +46,18 @@ export function invoiceTools(): McpTool<InvoiceMcpClients>[] {
         source: z.enum(['local', 'stripe', 'manual']).optional().describe('`local` was made here, `stripe` mirrors a Stripe invoice, `manual` was entered from a document issued elsewhere.'),
         fiscal_status: z.enum(['not_submitted', 'queued', 'submitted', 'accepted', 'rejected', 'cancelled']).optional().describe('Only invoices in this state with a tax system.'),
         customer_id: z.string().optional().describe('Only this customer\'s invoices: the customer\'s id.'),
+        external_number: z.string().optional().describe('Only the invoice with this exact external number (the number another system gave it).'),
         limit: z.number().int().min(1).max(100).optional().describe('Page size, 1 to 100 (default 25).'),
         offset: z.number().int().min(0).optional().describe('How many to skip, for the next page.'),
       }),
       access: 'read',
       permission: 'invoice.read',
-      run: async (ctx: { clients: InvoiceMcpClients }, a: { status?: string; payment_status?: PaymentStatus[]; overdue?: boolean; source?: InvoiceSource; fiscal_status?: FiscalStatus; customer_id?: string; limit?: number; offset?: number }) => ({
+      run: async (ctx: { clients: InvoiceMcpClients }, a: { status?: string; payment_status?: PaymentStatus[]; overdue?: boolean; source?: InvoiceSource; fiscal_status?: FiscalStatus; customer_id?: string; external_number?: string; limit?: number; offset?: number }) => ({
         invoices: await ctx.clients.invoice.list({
           limit: a.limit ?? 25,
           ...(a.offset ? { offset: a.offset } : {}), ...(a.status ? { status: a.status } : {}),
           ...(a.payment_status ? { payment_status: a.payment_status } : {}), ...(a.overdue !== undefined ? { overdue: a.overdue } : {}),
-          ...(a.source ? { source: a.source } : {}), ...(a.fiscal_status ? { fiscal_status: a.fiscal_status } : {}), ...(a.customer_id ? { customer_id: a.customer_id } : {}),
+          ...(a.source ? { source: a.source } : {}), ...(a.fiscal_status ? { fiscal_status: a.fiscal_status } : {}), ...(a.customer_id ? { customer_id: a.customer_id } : {}), ...(a.external_number ? { external_number: a.external_number } : {}),
         }),
       }),
     }),
@@ -71,6 +72,19 @@ export function invoiceTools(): McpTool<InvoiceMcpClients>[] {
       access: 'read',
       permission: 'invoice.read',
       run: async (ctx: { clients: InvoiceMcpClients }, a: { ref: string }) => ({ invoice: await ctx.clients.invoice.get(a.ref) }),
+    }),
+
+    defineTool({
+      name: 'invoice_numbering',
+      title: 'Show the numbering series',
+      description:
+        'Shows how the organization numbers its invoices: `{ prefix, digits, yearly, next, next_text }`, or `null` when it has no series and invoices are numbered 1, 2, 3. ' +
+        '`next_text` is the number the next invoice finalized now would get (for example BSF2026000000149: the prefix, the issue year, then the counter). ' +
+        'Read it before you finalize or before you tell someone what an invoice\'s number will be. Changing the series is invoice_configure_numbering, which is for administrators. Read only.',
+      input: z.object({}),
+      access: 'read',
+      permission: 'invoice.read',
+      run: async (ctx: { clients: InvoiceMcpClients }) => ({ numbering: await ctx.clients.invoice.getNumbering() }),
     }),
 
     defineTool({
@@ -100,15 +114,17 @@ export function invoiceTools(): McpTool<InvoiceMcpClients>[] {
         'Creates a DRAFT invoice for a customer and returns it. WRITES. The draft has no number and nothing is owed until it is finalized (invoice_finalize), so it is safe to prepare and then show the user. ' +
         'The customer must already exist: find it with customers_list; an unknown one is refused with `customer_not_found`. ' +
         'Lines carry a description, a quantity and a unit price in integer cents; the amounts and totals are computed for you. There is no tax in this version. ' +
+        'Give `external_number` only when another system (an e-Fatura portal, say) has already given this invoice a number: the invoice keeps it and takes none from the organization\'s series. Otherwise leave it out; the number comes when the invoice is finalized. ' +
         'It is recorded as you, the agent acting for the person who connected you.',
       input: z.object({
         customer_id,
         currency: z.string().length(3).describe('ISO 4217 code, e.g. EUR, USD, TRY.'),
         lines: z.array(Line).min(1).describe('At least one line.'),
+        external_number: z.string().min(1).max(64).optional().describe('A number another system already gave this invoice (an e-Fatura portal\'s, say), up to 64 characters. Give it only when you have one: the invoice then keeps it as its number and takes none from the organization\'s series. Unique among the organization\'s invoices (`external_number_taken`).'),
       }),
       access: 'write',
       permission: 'invoice.write',
-      run: async (ctx: { clients: InvoiceMcpClients }, a: { customer_id: string; currency: string; lines: z.infer<typeof Line>[] }) => ({
+      run: async (ctx: { clients: InvoiceMcpClients }, a: { customer_id: string; currency: string; lines: z.infer<typeof Line>[]; external_number?: string }) => ({
         invoice: await ctx.clients.invoice.create(a),
       }),
     }),
@@ -137,17 +153,18 @@ export function invoiceTools(): McpTool<InvoiceMcpClients>[] {
       name: 'invoice_finalize',
       title: 'Finalize an invoice',
       description:
-        'Issues a draft: it gets the next number of the organization, its lines and totals are frozen for good, and it becomes owed. WRITES, and it cannot be undone (only voided). ' +
+        'Issues a draft: it gets the next number of the organization\'s series (see invoice_numbering for what that reads like), its lines and totals are frozen for good, and it becomes owed. WRITES, and it cannot be undone (only voided). ' +
         'Ask the user to confirm before you do it. Optionally set `issued_at` and `due_at` (epoch milliseconds; the issue date defaults to now, no due date by default). ' +
-        'Only a draft can be finalized: otherwise `not_draft`.',
+        'If another system already numbered it, give `external_number`: that becomes the invoice\'s number and the series does not advance. Only a draft can be finalized: otherwise `not_draft`.',
       input: z.object({
         ref: REF,
         issued_at: z.number().int().optional().describe('Epoch milliseconds; default now.'),
         due_at: z.number().int().optional().describe('Epoch milliseconds; omit for no due date.'),
+        external_number: z.string().min(1).max(64).optional().describe('A number another system already gave this invoice. Then it IS the invoice\'s number and the organization\'s series does not advance. Leave it out to take the next number of the series (a configured one such as BSF2026000000149, else 1, 2, 3). Refused with `external_number_set` if the invoice already has a different one.'),
       }),
       access: 'write',
       permission: 'invoice.finalize',
-      async run(ctx: { clients: InvoiceMcpClients }, a: { ref: string; issued_at?: number; due_at?: number }) {
+      async run(ctx: { clients: InvoiceMcpClients }, a: { ref: string; issued_at?: number; due_at?: number; external_number?: string }) {
         const { ref, ...input } = a
         return { invoice: await ctx.clients.invoice.finalize(ref, input) }
       },
@@ -174,6 +191,24 @@ export function invoiceTools(): McpTool<InvoiceMcpClients>[] {
         const { ref, ...input } = a
         return { invoice: await ctx.clients.invoice.recordPayment(ref, input) }
       },
+    }),
+
+    defineTool({
+      name: 'invoice_configure_numbering',
+      title: 'Set the numbering series',
+      description:
+        'Sets how the organization numbers its invoices from now on: a `prefix` of 3 uppercase letters or digits, then the issue year, then a counter zero-padded to `digits` (prefix BSF, 9 digits: BSF2026000000148). ' +
+        'WRITES, and it is for an administrator (permission `invoice.configure`). It never renumbers a finalized invoice. `yearly: true` restarts the counter each calendar year; `next` continues an existing series from that counter and can only go forward (`next_behind` otherwise). ' +
+        'Ask the person to confirm the prefix, the width and the next number before you change it: these are legal numbers. Use invoice_numbering to read the current series; to give one invoice a number from another system use `external_number` on invoice_create or invoice_finalize instead.',
+      input: z.object({
+        prefix: z.string().regex(/^[A-Z0-9]{3}$/).describe('Exactly 3 uppercase letters or digits.'),
+        digits: z.number().int().min(1).max(12).describe('Counter width: 9 for e-Fatura.'),
+        yearly: z.boolean().describe('true: the counter restarts each calendar year (of the issue date).'),
+        next: z.number().int().min(1).optional().describe('The counter to continue from (this year\'s, when yearly). Omit to continue where the series is.'),
+      }),
+      access: 'write',
+      permission: 'invoice.configure',
+      run: async (ctx: { clients: InvoiceMcpClients }, a: { prefix: string; digits: number; yearly: boolean; next?: number }) => ({ numbering: await ctx.clients.invoice.setNumbering(a) }),
     }),
 
     defineTool({

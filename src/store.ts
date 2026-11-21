@@ -2,7 +2,7 @@ import { type FoldBase, FoldBaseError } from '@baseworks/foldbase'
 import { InvoiceEvents, TransactionEvents } from '@baseworks/invoice/events'
 import type { EmitAudit } from '@baseworks/auth/principal'
 import { createHash } from 'node:crypto'
-import { FISCAL_STATUSES, type FiscalStatus } from '@baseworks/invoice/events'
+import { FISCAL_STATUSES, NumberingEvents, type FiscalStatus } from '@baseworks/invoice/events'
 import type {
   ExternalRef,
   Fiscal,
@@ -15,6 +15,8 @@ import type {
   InvoiceSource,
   Metadata,
   MirrorInvoiceInput,
+  Numbering,
+  NumberingInput,
   PaymentStatus,
   TransactionDto,
   TransactionRow,
@@ -22,9 +24,9 @@ import type {
 import { generateShortId } from '@baseworks/core'
 
 /** What a caller sends, as the routes hand it over: snake_case, the old names already renamed. */
-export interface CreateInvoiceInput { customer_id: string; currency: string; lines: InvoiceLineInput[]; metadata?: Metadata }
-export interface UpdateInvoiceInput { customer_id?: string; lines?: InvoiceLineInput[]; metadata?: Metadata }
-export interface FinalizeInvoiceInput { issued_at?: number; due_at?: number }
+export interface CreateInvoiceInput { customer_id: string; currency: string; lines: InvoiceLineInput[]; metadata?: Metadata; external_number?: string }
+export interface UpdateInvoiceInput { customer_id?: string; lines?: InvoiceLineInput[]; metadata?: Metadata; external_number?: string | null }
+export interface FinalizeInvoiceInput { issued_at?: number; due_at?: number; external_number?: string }
 export interface RecordPaymentInput { amount_cents: number; method?: string; reference?: string; payment_id?: string }
 /** The list's filters (1.1.0). All combine with AND. */
 export interface ListInvoicesOptions {
@@ -36,6 +38,7 @@ export interface ListInvoicesOptions {
   source?: InvoiceSource
   fiscal_status?: FiscalStatus
   customer_id?: string
+  external_number?: string
 }
 /** The mirror upsert as the route hands it over: the customer already resolved and named. */
 export type MirrorInput = Omit<MirrorInvoiceInput, 'customer_id'> & { customer_id: string; customer_name: string }
@@ -159,6 +162,8 @@ function toInvoice(r: InvoiceRow): InvoiceDto {
     id: r.id,
     short_id: r.short_id,
     number: r.number > 0 ? r.number : null,
+    number_text: r.number_text || (r.number > 0 ? String(r.number) : null),
+    external_number: r.external_number || null,
     status: r.status,
     customer_id: r.customer_id,
     customer_name: r.customer_name === '' ? null : r.customer_name,
@@ -208,6 +213,8 @@ export function createStore(fb: FoldBase) {
       q: t.withAuth({ uid: 'invoice-service', role: 'admin' }),
       invoices: t.catalog(InvoiceEvents),
       transactions: t.catalog(TransactionEvents),
+      numbering: t.catalog(NumberingEvents),
+      events: (streamId: string, fromVersion: number) => t.readStream(streamId, { fromVersion, limit: 500 }),
       version: (streamId: string) => t.streamVersion(streamId).then((v) => v.version),
     }
   }
@@ -254,6 +261,7 @@ export function createStore(fb: FoldBase) {
     }
     if (opts.fiscal_status) and.push({ fiscal_status: { eq: opts.fiscal_status } })
     if (opts.customer_id) and.push({ customer_id: { eq: opts.customer_id } })
+    if (opts.external_number) and.push({ external_number: { eq: opts.external_number } })
     return and.length ? { and } : undefined
   }
 
@@ -299,6 +307,8 @@ export function createStore(fb: FoldBase) {
     const { lines, subtotal_cents } = priceLines(input.lines)
     const id = InvoiceEvents.newId()
     const now = Date.now()
+    const external_number = checkExternalNumber(input.external_number)
+    if (external_number) await claimExternalNumber(orgId, external_number, id, audit)
     await invoices.emit(id, 0, 'InvoiceDrafted', {
       customer_id: input.customer_id,
       customer_name: input.customer_name,
@@ -309,6 +319,7 @@ export function createStore(fb: FoldBase) {
       short_id: generateShortId(),
       source: 'local',
       metadata: JSON.stringify(checkMetadata(input.metadata ?? {})),
+      external_number,
       at: now,
     }, audit)
     return (await getInvoice(orgId, id))!
@@ -321,6 +332,8 @@ export function createStore(fb: FoldBase) {
     const expected = await version(row.id) // OCC base — captured before deciding
     if (row.status !== 'draft') throw new StoreError(409, 'not_draft', `Only draft invoices can be edited (this one is ${row.status})`)
     const priced = patch.lines ? priceLines(patch.lines) : { lines: parseLines(row.lines), subtotal_cents: row.subtotal_cents }
+    const external_number = patch.external_number === undefined ? (row.external_number ?? '') : checkExternalNumber(patch.external_number ?? undefined)
+    if (external_number && external_number !== (row.external_number ?? '')) await claimExternalNumber(orgId, external_number, row.id, audit)
     await invoices.emit(row.id, expected, 'InvoiceUpdated', {
       customer_id: patch.customer_id ?? row.customer_id,
       customer_name: patch.customer_name ?? row.customer_name,
@@ -328,17 +341,185 @@ export function createStore(fb: FoldBase) {
       subtotal_cents: priced.subtotal_cents,
       total_cents: priced.subtotal_cents,
       metadata: patch.metadata !== undefined ? JSON.stringify(checkMetadata(patch.metadata)) : (row.metadata ?? '{}'),
+      external_number,
       at: Date.now(),
     }, audit).catch(throwIfConflict)
     return (await getInvoice(orgId, row.id))!
   }
 
-  async function nextNumber(orgId: string): Promise<number> {
-    const { q } = scoped(orgId)
-    const res = await q.query<InvoiceRow>('invoices', { where: { number: { gt: 0 } }, sort: ['-number'], limit: 1 })
-    return (res.rows[0]?.number ?? 0) + 1
+  // ── numbers: gap-free and race-free ───────────────────────────────────────
+  //
+  // The number of a finalized invoice is a counter of a series key (`''` without a series, `BSF:2026` with one). The next
+  // counter is read from what has been finalized (the invoices are the truth, so nothing a failed or crashed call leaves
+  // behind can open a gap), and two finalizes that pick the same counter are told apart by a claim: a stream of its own,
+  // written at expected version, which only one writer wins. The loser looks again. A claim is given back when the finalize
+  // that took it fails; one left behind by a crash expires after CLAIM_LEASE_MS and then no one is waiting for it.
+
+  const CLAIM_LEASE_MS = 10_000
+  const claimPause = (ms: number) => new Promise((r) => setTimeout(r, ms))
+  const counterStream = (key: string, n: number) => `num-${createHash('sha256').update(`${key}\u0000${n}`).digest('hex').slice(0, 40)}`
+  const externalStream = (ext: string) => `ext-${createHash('sha256').update(ext).digest('hex').slice(0, 40)}`
+  const SETTINGS = 'numbering-settings'
+
+  async function lastEvent(orgId: string, stream: string): Promise<{ version: number; last: { type: string; payload: Record<string, any> } | null }> {
+    const { version, events } = scoped(orgId)
+    const v = await version(stream)
+    if (v === 0) return { version: 0, last: null }
+    const [e] = await events(stream, v - 1)
+    return { version: v, last: e ? { type: e.type, payload: e.payload as Record<string, any> } : null }
   }
 
+  type Settings = { prefix: string; digits: number; yearly: boolean; next: number; next_key: string; at: number }
+  async function settingsOf(orgId: string): Promise<Settings | null> {
+    const { last } = await lastEvent(orgId, SETTINGS)
+    return last?.type === 'NumberingConfigured' ? (last.payload as Settings) : null
+  }
+
+  /** The series key of an invoice issued at `issued_at`: '' without a series; the prefix, and the year when it restarts yearly. */
+  const keyOf = (s: Settings | null, issued_at: number) => (s ? `${s.prefix}:${s.yearly ? new Date(issued_at).getUTCFullYear() : ''}` : '')
+  const issueYear = (issued_at: number) => new Date(issued_at).getUTCFullYear()
+  const textOf = (s: Settings | null, issued_at: number, n: number) =>
+    s ? `${s.prefix}${issueYear(issued_at)}${String(n).padStart(s.digits, '0')}` : String(n)
+
+  /** The highest counter finalized under a series key (0 when none). */
+  async function highest(orgId: string, key: string): Promise<number> {
+    const { q } = scoped(orgId)
+    const inKey = key === '' ? { or: [{ series_key: { eq: '' } }, { series_key: { eq: null } }] } : { series_key: { eq: key } }
+    const res = await q.query<InvoiceRow>('invoices', { where: { and: [{ number: { gt: 0 } }, inKey] } as never, sort: ['-number'], limit: 1 })
+    return res.rows[0]?.number ?? 0
+  }
+
+  /** The counter the next invoice finalized under `key` would get. */
+  async function counterFor(orgId: string, s: Settings | null, key: string): Promise<number> {
+    const floor = s && s.next_key === key ? s.next : 1
+    return Math.max((await highest(orgId, key)) + 1, floor)
+  }
+
+  async function getNumbering(orgId: string): Promise<Numbering | null> {
+    const s = await settingsOf(orgId)
+    if (!s) return null
+    const now = Date.now()
+    const next = await counterFor(orgId, s, keyOf(s, now))
+    return { prefix: s.prefix, digits: s.digits, yearly: s.yearly, next, next_text: textOf(s, now, next), updated_at: s.at }
+  }
+
+  /**
+   * Set the series. The shape is the e-Fatura one: a prefix of 3 uppercase letters or digits, then the issue year, then a
+   * counter zero-padded to `digits`. It never renumbers anything finalized; it only decides the numbers still to come, and
+   * the counter can only go forward (`next` at or below what the series already issued is `409 next_behind`).
+   */
+  async function setNumbering(orgId: string, input: NumberingInput, audit: Audit): Promise<Numbering> {
+    if (!/^[A-Z0-9]{3}$/.test(input.prefix)) throw new StoreError(400, 'bad_numbering', 'prefix is 3 uppercase letters or digits')
+    if (!Number.isInteger(input.digits) || input.digits < 1 || input.digits > 12) throw new StoreError(400, 'bad_numbering', 'digits is a whole number from 1 to 12')
+    if (typeof input.yearly !== 'boolean') throw new StoreError(400, 'bad_numbering', 'yearly is true or false')
+    if (input.next !== undefined && (!Number.isInteger(input.next) || input.next < 1 || input.next >= 10 ** input.digits)) {
+      throw new StoreError(400, 'bad_numbering', `next is a whole number from 1 to ${10 ** input.digits - 1} for ${input.digits} digits`)
+    }
+    const { numbering } = scoped(orgId)
+    const now = Date.now()
+    const candidate: Settings = { prefix: input.prefix, digits: input.digits, yearly: input.yearly, next: 1, next_key: '', at: now }
+    const key = keyOf(candidate, now)
+    const issued = await highest(orgId, key)
+    if (input.next !== undefined && input.next <= issued) {
+      throw new StoreError(409, 'next_behind', `The series ${key} has already issued ${issued}: next must be above it`)
+    }
+    const next = input.next ?? issued + 1
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const { version } = await lastEvent(orgId, SETTINGS)
+      try {
+        await numbering.emit(SETTINGS, version, 'NumberingConfigured', { prefix: input.prefix, digits: input.digits, yearly: input.yearly, next, next_key: key, at: now }, audit)
+        return (await getNumbering(orgId))!
+      } catch (e) {
+        if (!(e instanceof FoldBaseError && e.status === 409)) throw e
+      }
+    }
+    throw new StoreError(409, 'conflict', 'The numbering changed concurrently — retry')
+  }
+
+  /** Back to plain 1, 2, 3 for what is finalized from now on. Nothing finalized changes. */
+  async function clearNumbering(orgId: string, audit: Audit): Promise<void> {
+    const { numbering } = scoped(orgId)
+    const { version, last } = await lastEvent(orgId, SETTINGS)
+    if (last?.type !== 'NumberingConfigured') return
+    await numbering.emit(SETTINGS, version, 'NumberingCleared', { at: Date.now() }, audit).catch(throwIfConflict)
+  }
+
+  /** Take the next counter of a series for one invoice. The caller gives it back with `releaseNumber` if its finalize fails. */
+  async function claimNumber(orgId: string, s: Settings | null, key: string, invoice_id: string, audit: Audit): Promise<number> {
+    const { numbering, q } = scoped(orgId)
+    const until = Date.now() + CLAIM_LEASE_MS + 2_000
+    while (Date.now() < until) {
+      const n = await counterFor(orgId, s, key)
+      if (s && n >= 10 ** s.digits) throw new StoreError(409, 'series_exhausted', `The series ${key} has used all its ${s.digits}-digit numbers`)
+      const stream = counterStream(key, n)
+      const { version, last } = await lastEvent(orgId, stream)
+      if (last?.type === 'NumberClaimed' && last.payload['invoice_id'] !== invoice_id) {
+        const holder = (await q.query<InvoiceRow>('invoices', { where: { id: { eq: String(last.payload['invoice_id']) } }, limit: 1 })).rows[0]
+        if (holder && holder.status !== 'draft') { await claimPause(5); continue } // it finalized: the counter moves on
+        if (Date.now() - Number(last.payload['at'] ?? 0) < CLAIM_LEASE_MS) { await claimPause(15); continue } // in flight
+        // a claim nobody finished and nobody holds any more: taken over
+      }
+      try {
+        await numbering.emit(stream, version, 'NumberClaimed', { invoice_id, series_key: key, number: n, at: Date.now() }, audit)
+        return n
+      } catch (e) {
+        if (!(e instanceof FoldBaseError && e.status === 409)) throw e
+      }
+    }
+    throw new StoreError(409, 'conflict', 'Another finalize is taking the next number right now — retry')
+  }
+
+  async function releaseNumber(orgId: string, key: string, n: number, invoice_id: string, audit: Audit): Promise<void> {
+    try {
+      const { numbering } = scoped(orgId)
+      const stream = counterStream(key, n)
+      const { version, last } = await lastEvent(orgId, stream)
+      if (last?.type === 'NumberClaimed' && last.payload['invoice_id'] === invoice_id) {
+        await numbering.emit(stream, version, 'NumberReleased', { invoice_id, at: Date.now() }, audit)
+      }
+    } catch { /* a claim left behind expires on its own */ }
+  }
+
+  const checkExternalNumber = (v: string | undefined): string => {
+    if (v === undefined || v === '') return ''
+    if (v.length > 64) throw new StoreError(400, 'bad_external_number', 'external_number is at most 64 characters')
+    if (v !== v.trim()) throw new StoreError(400, 'bad_external_number', 'external_number has no leading or trailing spaces')
+    return v
+  }
+
+  /**
+   * An external number is unique in an organization among its non-void invoices. Written like a counter claim: the stream of
+   * the number decides between two writers. A claim whose invoice really holds the number (and is not void) is a refusal; one
+   * whose invoice is not there (yet) is waited for while fresh and taken over once it is not.
+   */
+  async function claimExternalNumber(orgId: string, external_number: string, invoice_id: string, audit: Audit): Promise<void> {
+    const { numbering, q } = scoped(orgId)
+    const stream = externalStream(external_number)
+    const until = Date.now() + CLAIM_LEASE_MS + 2_000
+    while (Date.now() < until) {
+      const { version, last } = await lastEvent(orgId, stream)
+      if (last?.type === 'ExternalNumberClaimed' && last.payload['invoice_id'] !== invoice_id) {
+        const holder = (await q.query<InvoiceRow>('invoices', { where: { id: { eq: String(last.payload['invoice_id']) } }, limit: 1 })).rows[0]
+        if (holder && holder.external_number === external_number && holder.status !== 'void') {
+          throw new StoreError(409, 'external_number_taken', `Another invoice already has the number ${external_number}`)
+        }
+        if (!holder && Date.now() - Number(last.payload['at'] ?? 0) < CLAIM_LEASE_MS) { await claimPause(15); continue }
+      }
+      try {
+        await numbering.emit(stream, version, 'ExternalNumberClaimed', { external_number, invoice_id, at: Date.now() }, audit)
+        return
+      } catch (e) {
+        if (!(e instanceof FoldBaseError && e.status === 409)) throw e
+      }
+    }
+    throw new StoreError(409, 'conflict', `The number ${external_number} is being claimed by another write — retry`)
+  }
+
+  /**
+   * Issue a draft. Its number is, in this order: the external number it carries (then the invoice's number IS that number and
+   * the organization's series does not advance, so the two cannot disagree), or the next counter of the organization's series
+   * (`BSF2026000000149`), or the next plain counter (1, 2, 3).
+   */
   async function finalizeInvoice(orgId: string, ref: string, input: FinalizeInvoiceInput, audit: Audit): Promise<InvoiceDto> {
     const row = await requireRow(orgId, ref)
     refuseMirror(row, 'finalizing')
@@ -347,17 +528,43 @@ export function createStore(fb: FoldBase) {
     if (row.status !== 'draft') throw new StoreError(409, 'not_draft', `Only draft invoices can be finalized (this one is ${row.status})`)
     const lines = parseLines(row.lines)
     if (!lines.length) throw new StoreError(400, 'no_lines', 'Cannot finalize an invoice with no lines')
+    const given = checkExternalNumber(input.external_number)
+    const had = row.external_number ?? ''
+    if (given && had && given !== had) throw new StoreError(409, 'external_number_set', `This invoice already has the external number ${had}`)
+    const external_number = given || had
+    if (external_number && external_number !== had) await claimExternalNumber(orgId, external_number, row.id, audit)
     const now = Date.now()
-    const number = await nextNumber(orgId)
-    await invoices.emit(row.id, expected, 'InvoiceFinalized', {
-      number,
-      lines: JSON.stringify(lines), // the snapshot, in snake_case whichever release wrote the draft
-      subtotal_cents: row.subtotal_cents,
-      total_cents: row.total_cents,
-      issued_at: input.issued_at ?? now,
-      due_at: input.due_at ?? 0,
-      at: now,
-    }, audit).catch(throwIfConflict)
+    const issued_at = input.issued_at ?? now
+
+    let number = 0
+    let number_text = external_number
+    let series_key = ''
+    let claimed: { key: string; n: number } | null = null
+    if (!external_number) {
+      const s = await settingsOf(orgId)
+      series_key = keyOf(s, issued_at)
+      number = await claimNumber(orgId, s, series_key, row.id, audit)
+      number_text = textOf(s, issued_at, number)
+      claimed = { key: series_key, n: number }
+    }
+    try {
+      await invoices.emit(row.id, expected, 'InvoiceFinalized', {
+        number,
+        number_text,
+        series_key,
+        external_number,
+        lines: JSON.stringify(lines), // the snapshot, in snake_case whichever release wrote the draft
+        subtotal_cents: row.subtotal_cents,
+        total_cents: row.total_cents,
+        issued_at,
+        due_at: input.due_at ?? 0,
+        at: now,
+      }, audit)
+    } catch (e) {
+      // not finalized: the number goes back, so the series has no hole
+      if (claimed) await releaseNumber(orgId, claimed.key, claimed.n, row.id, audit)
+      return throwIfConflict(e)
+    }
     return (await getInvoice(orgId, row.id))!
   }
 
@@ -605,5 +812,5 @@ export function createStore(fb: FoldBase) {
     return (await getInvoice(orgId, row.id))!
   }
 
-  return { listInvoices, getInvoice, createInvoice, updateInvoice, finalizeInvoice, recordPayment, voidInvoice, listTransactions, mirrorInvoice, setFiscal }
+  return { listInvoices, getInvoice, createInvoice, updateInvoice, finalizeInvoice, recordPayment, voidInvoice, listTransactions, mirrorInvoice, setFiscal, getNumbering, setNumbering, clearNumbering }
 }

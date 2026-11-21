@@ -23,15 +23,18 @@ const CreateSchema = z.object({
   currency: z.string().length(3),
   lines: z.array(LineSchema).min(1),
   metadata: MetadataSchema.optional(),
+  external_number: z.string().min(1).max(64).optional(),
 })
 
 const UpdateSchema = z.object({
   customer_id: z.string().min(1).optional(),
   lines: z.array(LineSchema).min(1).optional(),
   metadata: MetadataSchema.optional(),
-}).refine((d) => d.customer_id !== undefined || d.lines !== undefined || d.metadata !== undefined, { message: 'Provide customer_id, lines and/or metadata' })
+  external_number: z.string().min(1).max(64).nullable().optional(),
+}).refine((d) => d.customer_id !== undefined || d.lines !== undefined || d.metadata !== undefined || d.external_number !== undefined, { message: 'Provide customer_id, lines, metadata and/or external_number' })
 
-const FinalizeSchema = z.object({ issued_at: z.number().int().optional(), due_at: z.number().int().optional() })
+const FinalizeSchema = z.object({ issued_at: z.number().int().optional(), due_at: z.number().int().optional(), external_number: z.string().min(1).max(64).optional() })
+const NumberingSchema = z.object({ prefix: z.string(), digits: z.number().int(), yearly: z.boolean(), next: z.number().int().optional() })
 const PaymentSchema = z.object({ amount_cents: z.number().int().positive(), method: z.string().optional(), reference: z.string().optional(), payment_id: z.string().min(1).max(200).optional() })
 const VoidSchema = z.object({ reason: z.string().optional() })
 
@@ -153,6 +156,7 @@ export function invoicesRouter(store: Store, orgBaseUrl: string, org: OrgAccess,
     const fiscal = c.req.query('fiscal_status')
     if (fiscal && !(FISCAL_STATUSES as readonly string[]).includes(fiscal)) return bad('fiscal_status', FISCAL_STATUSES)
     const customer_id = c.req.query('customer_id')
+    const external_number = c.req.query('external_number')
     return c.json({
       invoices: await store.listInvoices(orgOf(c), {
         limit, offset,
@@ -162,8 +166,19 @@ export function invoicesRouter(store: Store, orgBaseUrl: string, org: OrgAccess,
         ...(source ? { source: source as never } : {}),
         ...(fiscal ? { fiscal_status: fiscal as never } : {}),
         ...(customer_id ? { customer_id } : {}),
+        ...(external_number ? { external_number } : {}),
       }),
     })
+  })
+
+  // The organization's numbering series (1.2.0): `{ prefix, digits, yearly, next }`, null while it has none and numbers
+  // 1, 2, 3. Changing it never renumbers anything finalized.
+  app.get('/settings/numbering', permit(org, 'invoice.read'), async (c) => c.json({ numbering: await store.getNumbering(orgOf(c)) }))
+  app.put('/settings/numbering', permit(org, 'invoice.configure'), zValidator('json', NumberingSchema), async (c) =>
+    c.json({ numbering: await store.setNumbering(orgOf(c), c.req.valid('json'), auditOf(c, { org_id: orgOf(c) })).catch(fail) }))
+  app.delete('/settings/numbering', permit(org, 'invoice.configure'), async (c) => {
+    await store.clearNumbering(orgOf(c), auditOf(c, { org_id: orgOf(c) })).catch(fail)
+    return c.json({ numbering: null })
   })
 
   // The transaction ledger (all org money movements). Registered before the
@@ -207,7 +222,7 @@ export function invoicesRouter(store: Store, orgBaseUrl: string, org: OrgAccess,
 
   app.patch('/invoices/:ref', permit(org, 'invoice.write'), body(UpdateSchema), async (c) => {
     const input = c.req.valid('json')
-    const patch: Parameters<Store['updateInvoice']>[2] = { ...(input.lines ? { lines: input.lines } : {}), ...(input.metadata ? { metadata: input.metadata } : {}) }
+    const patch: Parameters<Store['updateInvoice']>[2] = { ...(input.lines ? { lines: input.lines } : {}), ...(input.metadata ? { metadata: input.metadata } : {}), ...(input.external_number !== undefined ? { external_number: input.external_number } : {}) }
     if (input.customer_id !== undefined) {
       const customer = await resolveCustomer(c.get('realm_token'), orgOf(c), input.customer_id).catch(fail)
       patch.customer_id = customer.id
