@@ -273,6 +273,8 @@ export interface Numbering {
   prefix: string
   digits: number
   yearly: boolean
+  /** IANA name (`Europe/Istanbul`); `UTC` when none is set. The year in the number and the yearly reset follow the issue date in it. */
+  time_zone: string
   /** The counter the next invoice finalized now would get. */
   next: number
   /** What that number would read, for the current year. */
@@ -287,6 +289,8 @@ export interface NumberingInput {
   digits: number
   /** true: the counter restarts each calendar year (of the issue date). */
   yearly: boolean
+  /** IANA name. Omitted: stays as it was (UTC if never set). */
+  time_zone?: string
   /** The counter to continue from (this year's, when yearly). Omitted: the series continues where it is. It can only go forward. */
   next?: number
 }

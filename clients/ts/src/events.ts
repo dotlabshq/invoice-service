@@ -132,6 +132,7 @@ export const NumberingEvents = defineAggregate('numbering', {
     yearly: z.boolean(),
     next: z.number().int(), // the counter `next_key` starts from
     next_key: z.string(), // the series key `next` applies to (prefix + year when yearly)
+    time_zone: z.string().optional(), // IANA name; absent = UTC. The year in the number and the yearly reset follow it
     at: z.number().int(),
   }),
   NumberingCleared: z.object({ at: z.number().int() }),

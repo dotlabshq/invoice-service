@@ -10,6 +10,11 @@ From tallyroll's first real use (request 2026-11-21, item 1): an organization co
   `{ prefix, digits, yearly, next }`; a number is prefix (3 uppercase letters or digits) + issue year + counter zero-padded to
   `digits` (`BSF2026000000148`). `yearly` restarts the counter each calendar year; `next` continues a series and only goes
   forward. Without a series: 1, 2, 3 as before. Changing the series never renumbers a finalized invoice.
+  `time_zone` (IANA, validated; UTC when none is set; kept when a later change omits it): the year in the number and the yearly
+  restart follow the issue date in that zone. A change that omits `next` keeps a starting point not yet reached.
+- **Fixes a concurrency bug present since 1.0:** writes read the invoice before they read the stream version, so a competing write
+  could slip between: two finalizes of one invoice both succeeded (a hole in the numbers), concurrent payments overwrote each
+  other, an invoice finalized or paid in between could still be edited or voided. Version first, then the row.
 - **Gap-free and race-free numbers.** The `nextNumber` race is closed: a claim stream per (series, counter), written at expected
   version, serializes finalizes; a failed finalize gives its number back; a crashed claim expires after 10 s. Tests hammer
   concurrent finalizes.

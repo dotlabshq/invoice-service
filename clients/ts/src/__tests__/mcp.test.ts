@@ -86,8 +86,8 @@ describe('through a real MCP client', () => {
   it('numbering: read with invoice.read, set only with invoice.configure; the shape is checked before the call', async () => {
     const c = await session()
     expect(out(await c.callTool({ name: 'invoice_numbering', arguments: {} }))).toEqual({ numbering: { prefix: 'BSF', digits: 9, yearly: true, next: 149, next_text: 'BSF2026000000149', updated_at: 1 } })
-    await c.callTool({ name: 'invoice_configure_numbering', arguments: { prefix: 'BSF', digits: 9, yearly: true, next: 148 } })
-    expect(calls).toEqual([['getNumbering'], ['setNumbering', { prefix: 'BSF', digits: 9, yearly: true, next: 148 }]])
+    await c.callTool({ name: 'invoice_configure_numbering', arguments: { prefix: 'BSF', digits: 9, yearly: true, next: 148, time_zone: 'Europe/Istanbul' } })
+    expect(calls).toEqual([['getNumbering'], ['setNumbering', { prefix: 'BSF', digits: 9, yearly: true, next: 148, time_zone: 'Europe/Istanbul' }]])
     calls.length = 0
     for (const bad of [{ prefix: 'bsf', digits: 9, yearly: true }, { prefix: 'BS', digits: 9, yearly: true }, { prefix: 'BSF', digits: 13, yearly: true }, { prefix: 'BSF', digits: 9 }, { prefix: 'BSF', digits: 9, yearly: true, next: 0 }]) {
       expect(await refused(c, 'invoice_configure_numbering', bad), JSON.stringify(bad)).toBeTruthy()

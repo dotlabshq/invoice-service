@@ -46,7 +46,8 @@ info:
 
     **Numbers (1.2.0).** An organization may set a numbering series
     (`PUT /settings/numbering`, `invoice.configure`): a prefix of 3 uppercase
-    letters or digits, the issue year, then a counter zero-padded to `digits` —
+    letters or digits, the issue year (as the calendar of `time_zone` has the issue
+    date, UTC when none is set), then a counter zero-padded to `digits` —
     `BSF2026000000148` for prefix BSF, 9 digits. `yearly` restarts the counter each
     calendar year; `next` continues an existing series. Without a series invoices
     are numbered 1, 2, 3. `number` is the counter, `number_text` the number as
@@ -208,6 +209,9 @@ paths:
                 prefix: { type: string, pattern: "^[A-Z0-9]{3}$" }
                 digits: { type: integer, minimum: 1, maximum: 12 }
                 yearly: { type: boolean }
+                time_zone:
+                  type: string
+                  description: IANA name (`Europe/Istanbul`). The year in the number and the yearly restart follow the issue date there. Kept when omitted; UTC if never set. `400 bad_numbering` for anything else.
                 next: { type: integer, minimum: 1 }
       responses:
         "200":
@@ -637,6 +641,7 @@ components:
         prefix: { type: string }
         digits: { type: integer }
         yearly: { type: boolean }
+        time_zone: { type: string, description: IANA name; `UTC` when none is set. }
         next: { type: integer, description: The counter the next invoice finalized now would get. }
         next_text: { type: string, description: What it would read, for the current year. }
         updated_at: { type: integer }

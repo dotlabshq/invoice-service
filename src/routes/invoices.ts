@@ -34,7 +34,7 @@ const UpdateSchema = z.object({
 }).refine((d) => d.customer_id !== undefined || d.lines !== undefined || d.metadata !== undefined || d.external_number !== undefined, { message: 'Provide customer_id, lines, metadata and/or external_number' })
 
 const FinalizeSchema = z.object({ issued_at: z.number().int().optional(), due_at: z.number().int().optional(), external_number: z.string().min(1).max(64).optional() })
-const NumberingSchema = z.object({ prefix: z.string(), digits: z.number().int(), yearly: z.boolean(), next: z.number().int().optional() })
+const NumberingSchema = z.object({ prefix: z.string(), digits: z.number().int(), yearly: z.boolean(), next: z.number().int().optional(), time_zone: z.string().min(1).max(64).optional() })
 const PaymentSchema = z.object({ amount_cents: z.number().int().positive(), method: z.string().optional(), reference: z.string().optional(), payment_id: z.string().min(1).max(200).optional() })
 const VoidSchema = z.object({ reason: z.string().optional() })
 

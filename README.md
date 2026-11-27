@@ -114,13 +114,17 @@ no refs, `{}`, no tax, no fiscal state). Rolling back to 1.0 leaves mirrors unre
 
 ## Numbers (1.2.0)
 
-- **A series per organization**, set with `PUT /settings/numbering` (`invoice.configure`): `{ prefix, digits, yearly, next }`. A
-  number reads `PREFIX` (3 uppercase letters or digits) + the **issue year** (4 digits) + the counter zero-padded to `digits`:
+- **A series per organization**, set with `PUT /settings/numbering` (`invoice.configure`): `{ prefix, digits, yearly, next, time_zone }`. A
+  number reads `PREFIX` (3 uppercase letters or digits) + the **issue year** (4 digits, the calendar year of the issue date in `time_zone`) + the counter zero-padded to `digits`:
   prefix `BSF`, 9 digits, counter 148 → `BSF2026000000148` (the e-Fatura shape). `yearly: true` restarts the counter each
   calendar year of the issue date; `next` continues an existing series (this year's counter, when yearly) and can only go
   forward (`409 next_behind`). `GET` shows it with `next` and `next_text` (what the next invoice would read); `DELETE` goes back to
   plain 1, 2, 3. An organization without a series keeps today's numbering. A different prefix is a different series with its own
   counter. **Changing the series never renumbers a finalized invoice**; it only decides what comes next.
+- **`time_zone`** (an IANA name such as `Europe/Istanbul`, validated; **UTC when none is set**) decides which year an invoice belongs
+  to, for the year in the number and for the yearly restart: an invoice issued at 00:30 on 1 January in Istanbul is in the new
+  year's series although UTC still says December. A later `PUT` that omits it keeps it. Changing it renumbers nothing. **Set it
+  before the first invoice of a series.**
 - Every invoice answers `number` (the counter; `null` for a draft and for an invoice whose number is external) and `number_text`
   (the number as printed). For plain numbering they read `7` and `"7"`.
 - **`external_number`** (up to 64 characters, no stray spaces) is a number another system gave a *local* invoice (an e-Fatura
@@ -137,6 +141,12 @@ no refs, `{}`, no tax, no fiscal state). Rolling back to 1.0 leaves mirrors unre
   the number over, so even that opens no gap (the counter is always recomputed from the finalized invoices). A *void* invoice keeps
   its number (it was issued) and the series does not reuse it, which is what a legal sequence wants. Tests hammer concurrent finalizes.
   The series' `digits` bound the counter: past them a finalize is `409 series_exhausted`.
+
+## Writes decide on the version they write
+
+Every write reads the stream's version first and the invoice second, then emits at that version: a competing write is either seen
+or makes this one a `409 conflict` (retry). Until 1.2.0 the order was the other way round, so two concurrent finalizes could both
+succeed (leaving a hole in the numbers) and two concurrent payments could overwrite each other.
 
 ## Customers
 

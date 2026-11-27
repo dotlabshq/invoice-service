@@ -3,7 +3,7 @@
  * external number of an invoice.
  */
 import { createHash } from 'node:crypto'
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { FoldBase } from '@baseworks/foldbase'
 import { bootTestFoldBase, fakeOrgService, makeTestApp, newOrgId, type TestFoldBase } from './setup.js'
 
@@ -20,7 +20,7 @@ const as = (role: string) => { restore?.(); restore = fakeOrgService({ [orgId]: 
 beforeAll(async () => { fb = await bootTestFoldBase() }, 30_000)
 afterAll(async () => { await fb.stop() })
 beforeEach(async () => { orgId = newOrgId(); app = await makeTestApp(fb, orgId); restore = fakeOrgService({ [orgId]: 'owner' }) })
-afterEach(() => restore())
+afterEach(() => { restore(); vi.useRealTimers() })
 
 const LINES = [{ description: 'Postgres', quantity: 2, unit_price_cents: 4900 }]
 const Y26 = Date.UTC(2026, 5, 1), Y27 = Date.UTC(2027, 2, 1)
@@ -143,6 +143,82 @@ describe('the series', () => {
   })
 })
 
+describe('the year follows the issue date in the organization\'s time zone', () => {
+  // Istanbul is UTC+3 all year: its new year begins at 21:00 UTC on 31 December.
+  const IST_LAST = Date.UTC(2026, 11, 31, 20, 59, 59, 999) // 31 Dec 2026 23:59:59.999 in Istanbul
+  const IST_FIRST = Date.UTC(2026, 11, 31, 21, 0, 0, 0) // 1 Jan 2027 00:00:00 in Istanbul
+  // New York is UTC-5 in winter: its new year begins at 05:00 UTC on 1 January.
+  const NY_LAST = Date.UTC(2027, 0, 1, 4, 59, 59, 999)
+  const NY_FIRST = Date.UTC(2027, 0, 1, 5, 0, 0, 0)
+  const set = (o: J = {}) => setSeries({ prefix: 'BSF', digits: 9, yearly: true, next: 148, ...o })
+
+  it('Europe/Istanbul: 23:30 on 31 December is the old year, 00:00 on 1 January the new one, and the counter restarts there', async () => {
+    const res = await json(await set({ time_zone: 'Europe/Istanbul' }))
+    expect(res.numbering.time_zone).toBe('Europe/Istanbul')
+    expect((await issue({ issued_at: Date.UTC(2026, 11, 31, 20, 30) })).number_text).toBe('BSF2026000000148') // 23:30 in Istanbul
+    expect((await issue({ issued_at: IST_LAST })).number_text).toBe('BSF2026000000149')
+    expect((await issue({ issued_at: IST_FIRST })).number_text).toBe('BSF2027000000001')
+    expect((await issue({ issued_at: Date.UTC(2026, 11, 31, 23, 30) })).number_text).toBe('BSF2027000000002') // 02:30 on 1 Jan in Istanbul, still 2026 in UTC
+    expect((await issue({ issued_at: Date.UTC(2027, 0, 1, 1) })).number_text).toBe('BSF2027000000003')
+    expect((await issue({ issued_at: IST_LAST })).number_text).toBe('BSF2026000000150') // a back-dated one takes the old year's counter
+  })
+
+  it('a zone west of UTC: the first hours of 1 January UTC are still the old year there', async () => {
+    await set({ time_zone: 'America/New_York' })
+    expect((await issue({ issued_at: Date.UTC(2027, 0, 1, 0, 30) })).number_text).toBe('BSF2026000000148')
+    expect((await issue({ issued_at: NY_LAST })).number_text).toBe('BSF2026000000149')
+    expect((await issue({ issued_at: NY_FIRST })).number_text).toBe('BSF2027000000001')
+  })
+
+  it('UTC when no zone is set', async () => {
+    const res = await json(await set())
+    expect(res.numbering.time_zone).toBe('UTC')
+    expect((await issue({ issued_at: Date.UTC(2026, 11, 31, 23, 59, 59, 999) })).number_text).toBe('BSF2026000000148')
+    expect((await issue({ issued_at: Date.UTC(2027, 0, 1) })).number_text).toBe('BSF2027000000001')
+  })
+
+  it('without an issue date, and in what the settings preview, the same year as the clock in that zone', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(IST_LAST)
+    await set({ time_zone: 'Europe/Istanbul' })
+    expect((await getSeries())!['next_text']).toBe('BSF2026000000148')
+    vi.setSystemTime(IST_FIRST) // still 31 December in UTC
+    expect((await getSeries())!['next_text']).toBe('BSF2027000000001')
+    expect((await issue()).number_text).toBe('BSF2027000000001')
+    expect((await getSeries())!['next']).toBe(2)
+  })
+
+  it('not yearly: the counter carries on, the year printed is still the zone\'s', async () => {
+    await setSeries({ prefix: 'INV', digits: 4, yearly: false, time_zone: 'Europe/Istanbul' })
+    expect((await issue({ issued_at: IST_LAST })).number_text).toBe('INV20260001')
+    expect((await issue({ issued_at: IST_FIRST })).number_text).toBe('INV20270002')
+  })
+
+  it('refuses what is not a zone name; keeps the zone when a change does not name one', async () => {
+    for (const bad of ['Istanbul', 'Europe/Nowhere', '+03:00', 'GMT+3 ', 'x'.repeat(65), '']) {
+      const res = await set({ time_zone: bad })
+      expect(res.status, JSON.stringify(bad)).toBe(400)
+    }
+    expect(await getSeries()).toBeNull()
+    expect((await json(await set({ time_zone: 'europe/istanbul' }))).numbering.time_zone).toBe('Europe/Istanbul')
+    expect((await json(await setSeries({ prefix: 'BSF', digits: 10, yearly: true }))).numbering.time_zone).toBe('Europe/Istanbul')
+    expect((await json(await setSeries({ prefix: 'BSF', digits: 10, yearly: true, time_zone: 'UTC' }))).numbering.time_zone).toBe('UTC')
+  })
+
+  it('changing the zone never renumbers, and keeps a starting point not yet reached', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(Date.UTC(2026, 5, 1))
+    await set() // next 148, nothing issued yet
+    const changed = await json(await setSeries({ prefix: 'BSF', digits: 9, yearly: true, time_zone: 'Europe/Istanbul' }))
+    expect(changed.numbering.next).toBe(148)
+    const a = await issue()
+    expect(a.number_text).toBe('BSF2026000000148')
+    await setSeries({ prefix: 'BSF', digits: 9, yearly: true, time_zone: 'America/New_York' })
+    expect((await json(await app.get(`/api/invoices/${a.id}`))).invoice.number_text).toBe('BSF2026000000148')
+    expect((await issue()).number_text).toBe('BSF2026000000149')
+  })
+})
+
 describe('numbers are gap-free and race-free', () => {
   const numbers = async () => ((await json(await app.get('/api/invoices?limit=500'))).invoices as J[]).filter((i) => i.number).map((i) => i.number as number).sort((a, b) => a - b)
 
@@ -197,6 +273,13 @@ describe('numbers are gap-free and race-free', () => {
     expect(b.number).toBe(2)
     expect(await numbers()).toEqual([1, 2])
   })
+
+  it('a claim whose invoice finalized under another number is dead: it does not block the series', async () => {
+    const first = (await issue()).id as string // number 1
+    // a release that got lost: counter 2 is still claimed for an invoice that is finalized with 1
+    await raw().append(counterStream('', 2), 0, [{ type: 'NumberClaimed', streamId: counterStream('', 2), actor: 'test', payload: { invoice_id: first, series_key: '', number: 2, at: Date.now() } }], { streamType: 'numbering' })
+    expect((await issue()).number).toBe(2)
+  }, 8_000)
 
   it('a number given back by a failed finalize is the next one handed out', async () => {
     const d = await draft()

@@ -260,9 +260,9 @@ export function buildInvoiceCommand(deps: InvoiceCliDeps): Command {
       }),
   )
 
-  const showNumbering = (n: { prefix: string; digits: number; yearly: boolean; next: number; next_text: string } | null) =>
+  const showNumbering = (n: { prefix: string; digits: number; yearly: boolean; time_zone: string; next: number; next_text: string } | null) =>
     n
-      ? kv([['prefix', n.prefix], ['digits', String(n.digits)], ['yearly', n.yearly ? 'yes (the counter restarts each year)' : 'no'], ['next', `${n.next}  →  ${n.next_text}`]])
+      ? kv([['prefix', n.prefix], ['digits', String(n.digits)], ['yearly', n.yearly ? 'yes (the counter restarts each year)' : 'no'], ['time_zone', n.time_zone], ['next', `${n.next}  →  ${n.next_text}`]])
       : console.log('No series: invoices are numbered 1, 2, 3.')
   cmd.addCommand(
     new Command('numbering')
@@ -278,10 +278,11 @@ export function buildInvoiceCommand(deps: InvoiceCliDeps): Command {
           .requiredOption('--prefix <prefix>', '3 uppercase letters or digits, e.g. BSF')
           .requiredOption('--digits <n>', 'Counter width, 1 to 12 (9 for e-Fatura)')
           .option('--yearly', 'The counter restarts each calendar year')
+          .option('--time-zone <zone>', 'IANA name, e.g. Europe/Istanbul: the year follows the issue date there (kept when omitted; UTC if never set)')
           .option('--next <n>', 'Continue from this counter (this year\'s, when yearly); it can only go forward')
-          .action(async (opts: { prefix: string; digits: string; yearly?: boolean; next?: string }) => {
+          .action(async (opts: { prefix: string; digits: string; yearly?: boolean; timeZone?: string; next?: string }) => {
             const res = await http.api<{ numbering: Parameters<typeof showNumbering>[0] }>('PUT', '/settings/numbering', {
-              prefix: opts.prefix, digits: Number(opts.digits), yearly: !!opts.yearly, ...(opts.next ? { next: Number(opts.next) } : {}),
+              prefix: opts.prefix, digits: Number(opts.digits), yearly: !!opts.yearly, ...(opts.next ? { next: Number(opts.next) } : {}), ...(opts.timeZone ? { time_zone: opts.timeZone } : {}),
             }).catch(die)
             success('Numbering series set.')
             showNumbering(res.numbering)

@@ -80,7 +80,8 @@ throw `InvoiceError` `409 mirrored`.
 
 ```ts
 await invoices.getNumbering()   // null (plain 1, 2, 3) or { prefix, digits, yearly, next, next_text, updated_at }
-await invoices.setNumbering({ prefix: 'BSF', digits: 9, yearly: true, next: 148 })   // needs invoice.configure; never renumbers
+await invoices.setNumbering({ prefix: 'BSF', digits: 9, yearly: true, next: 148, time_zone: 'Europe/Istanbul' })   // needs invoice.configure; never renumbers
+// time_zone: the year in the number and the yearly restart follow the issue date there (UTC when never set; kept when omitted)
 await invoices.clearNumbering()
 
 await invoices.create({ customer_id, currency, lines, external_number: 'PORTAL-77' })   // another system's number
@@ -89,7 +90,7 @@ await invoices.list({ external_number: 'PORTAL-77' })           // exact
 // invoice.number (the counter), invoice.number_text ('BSF2026000000148'), invoice.external_number
 ```
 
-CLI: `invoices numbering`, `invoices numbering set --prefix BSF --digits 9 --yearly --next 148`, `invoices numbering clear`;
+CLI: `invoices numbering`, `invoices numbering set --prefix BSF --digits 9 --yearly --time-zone Europe/Istanbul --next 148`, `invoices numbering clear`;
 `invoices create|finalize --number <external>`; `invoices --external-number <n>`; the NO column shows the printed number.
 
 ### Deprecated names
