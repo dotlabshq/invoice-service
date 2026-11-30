@@ -16,6 +16,7 @@ const fake = {
   recordPayment: async (ref: string, a: unknown) => { calls.push(['recordPayment', ref, a]); return { id: ref, status: 'paid' } },
   void: async (ref: string, reason?: string) => { calls.push(['void', ref, reason]); return { id: ref, status: 'void' } },
   getNumbering: async () => { calls.push(['getNumbering']); return { prefix: 'BSF', digits: 9, yearly: true, next: 149, next_text: 'BSF2026000000149', updated_at: 1 } },
+  setExternalNumber: async (ref: string, external_number: string) => { calls.push(['setExternalNumber', ref, external_number]); return { id: ref, external_number } },
   setNumbering: async (a: unknown) => { calls.push(['setNumbering', a]); return { ...(a as object), next: 1, next_text: 'x', updated_at: 2 } },
   transactions: async (o: unknown) => { calls.push(['transactions', o]); return [{ id: 't1' }] },
   invoiceTransactions: async (ref: string) => { calls.push(['invoiceTransactions', ref]); return [{ id: 't2' }] },
@@ -41,10 +42,10 @@ describe('the tool set', () => {
     expect(tools.map((t) => [t.name, t.access, t.permission])).toEqual([
       ['invoice_list', 'read', 'invoice.read'], ['invoice_get', 'read', 'invoice.read'], ['invoice_numbering', 'read', 'invoice.read'], ['invoice_transactions', 'read', 'invoice.read'],
       ['invoice_create', 'write', 'invoice.write'], ['invoice_update', 'write', 'invoice.write'],
-      ['invoice_finalize', 'write', 'invoice.finalize'], ['invoice_record_payment', 'write', 'invoice.record_payment'],
+      ['invoice_finalize', 'write', 'invoice.finalize'], ['invoice_set_external_number', 'write', 'invoice.fiscal_update'], ['invoice_record_payment', 'write', 'invoice.record_payment'],
       ['invoice_configure_numbering', 'write', 'invoice.configure'], ['invoice_void', 'write', 'invoice.void'],
     ])
-    expect(composeTools(tools)).toHaveLength(10)
+    expect(composeTools(tools)).toHaveLength(11)
     expect(() => composeTools(tools, invoiceTools())).toThrow(/duplicate/)
   })
   it('permission names are the ones invoice-service registers', async () => {
@@ -68,11 +69,11 @@ describe('the tool set', () => {
 })
 
 describe('through a real MCP client', () => {
-  it('lists the ten tools; reads are hinted read-only, writes are not', async () => {
+  it('lists the eleven tools; reads are hinted read-only, writes are not', async () => {
     const t = (await (await session()).listTools()).tools
-    expect(t).toHaveLength(10)
+    expect(t).toHaveLength(11)
     expect(t.find((x) => x.name === 'invoice_get')!.annotations).toMatchObject({ readOnlyHint: true })
-    for (const n of ['invoice_create', 'invoice_finalize', 'invoice_record_payment', 'invoice_void']) expect(t.find((x) => x.name === n)!.annotations, n).toMatchObject({ readOnlyHint: false })
+    for (const n of ['invoice_create', 'invoice_finalize', 'invoice_set_external_number', 'invoice_record_payment', 'invoice_void']) expect(t.find((x) => x.name === n)!.annotations, n).toMatchObject({ readOnlyHint: false })
     expect((t.find((x) => x.name === 'invoice_create')!.inputSchema as { required?: string[] }).required).toEqual(['customer_id', 'currency', 'lines'])
   })
 
@@ -114,6 +115,21 @@ describe('through a real MCP client', () => {
     expect(d['invoice_configure_numbering']).toMatch(/administrator/)
     expect(d['invoice_configure_numbering']).toMatch(/never renumbers/)
     expect(d['invoice_configure_numbering']).toMatch(/invoice_numbering/)
+  })
+
+  it('set_external_number: a write behind the fiscal permission, described as one-time', async () => {
+    const c = await session()
+    expect(out(await c.callTool({ name: 'invoice_set_external_number', arguments: { ref: 'i1', external_number: 'GIB-1' } }))).toEqual({ invoice: { id: 'i1', external_number: 'GIB-1' } })
+    expect(calls).toEqual([['setExternalNumber', 'i1', 'GIB-1']])
+    calls.length = 0
+    for (const bad of [{ ref: 'i1' }, { ref: 'i1', external_number: '' }, { ref: 'i1', external_number: 'x'.repeat(65) }]) expect(await refused(c, 'invoice_set_external_number', bad), JSON.stringify(bad)).toBeTruthy()
+    expect(calls).toEqual([])
+    const d = invoiceTools().find((t) => t.name === 'invoice_set_external_number')!.description
+    expect(d).toMatch(/one-time/)
+    expect(d).toMatch(/fiscal permission/)
+    expect(d).toMatch(/WRITES/)
+    const writer = await session({ permissions: async () => ['invoice.read', 'invoice.write', 'invoice.finalize'] })
+    expect((await writer.listTools()).tools.map((x) => x.name)).not.toContain('invoice_set_external_number')
   })
 
   it('record_payment: payment_id is passed on', async () => {

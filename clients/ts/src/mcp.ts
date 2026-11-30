@@ -9,7 +9,7 @@
  *   // ctx.clients.invoice is an InvoiceClient built from the realm token
  *
  * Money is integer cents everywhere. A finalized invoice is a legal record: there is no tool that
- * edits one, and recording a payment and voiding are separate permissions so an organization can
+ * edits one (invoice_set_external_number only adds a missing portal number, once), and recording a payment and voiding are separate permissions so an organization can
  * give a model drafts and not the books.
  */
 import { z } from 'zod'
@@ -168,6 +168,19 @@ export function invoiceTools(): McpTool<InvoiceMcpClients>[] {
         const { ref, ...input } = a
         return { invoice: await ctx.clients.invoice.finalize(ref, input) }
       },
+    }),
+
+    defineTool({
+      name: 'invoice_set_external_number',
+      title: 'Set the portal number of an issued invoice',
+      description:
+        'Records the number another system (the e-Arşiv / GİB portal, say) gave an invoice that is ALREADY finalized or paid, and returns the invoice. WRITES, and it is one-time: once set it cannot be changed or removed here (a wrong number is corrected only by voiding the invoice and issuing it again). ' +
+        'It needs the fiscal permission (`invoice.fiscal_update`). Ask the user to confirm the number first. The same number again changes nothing; a different one is `external_number_set`; a number another invoice holds is `external_number_taken`. ' +
+        'The invoice\'s own `number` and `number_text` stay as issued. A draft is `use_update` (give `external_number` on invoice_finalize instead), a void invoice `void`, a Stripe mirror `mirrored`.',
+      input: z.object({ ref: REF, external_number: z.string().min(1).max(64).describe('The number exactly as the other system printed it, up to 64 characters, no leading or trailing spaces.') }),
+      access: 'write',
+      permission: 'invoice.fiscal_update',
+      run: async (ctx: { clients: InvoiceMcpClients }, a: { ref: string; external_number: string }) => ({ invoice: await ctx.clients.invoice.setExternalNumber(a.ref, a.external_number) }),
     }),
 
     defineTool({

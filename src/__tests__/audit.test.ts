@@ -98,6 +98,15 @@ describe.each(KINDS)('$name writes', (k) => {
     expectAudit((await stream(txn))[0]!, paid.id)
   })
 
+  it('external number of an issued invoice: carries the envelope', async () => {
+    const id = await invoiceOf(await call('POST', '/api/invoices', makeToken('u-owner'), { customer_id: 'cus_1', currency: 'EUR', lines: LINES }))
+    await call('POST', `/api/invoices/${id}/finalize`, makeToken('u-owner'), {})
+    const set = await call('PUT', `/api/invoices/${id}/external-number`, k.token(), { external_number: `GIB-${reqN}` })
+    expect(set.status).toBe(200)
+    expect((await stream(id)).at(-1)!.type).toBe('InvoiceExternalNumberSet')
+    expectAudit((await stream(id)).at(-1)!, set.id)
+  })
+
   it('void: carries the envelope', async () => {
     const id = await invoiceOf(await call('POST', '/api/invoices', makeToken('u-owner'), { customer_id: 'cus_1', currency: 'EUR', lines: LINES }))
     await call('POST', `/api/invoices/${id}/finalize`, makeToken('u-owner'), {})

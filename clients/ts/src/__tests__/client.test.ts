@@ -104,6 +104,14 @@ describe('1.1.0: the list filters, the mirror, the fiscal state', () => {
   }) as unknown as typeof fetch
   const c = () => new InvoiceClient({ base_url: 'http://i.test/api', fetch: g })
 
+  it('setExternalNumber PUTs the number and reads the invoice', async () => {
+    const seen: Array<{ method?: string; url: string; body: unknown }> = []
+    const f = (async (url: string, init?: RequestInit) => { seen.push({ method: init?.method, url: String(url), body: JSON.parse(String(init?.body)) }); return new Response(JSON.stringify({ invoice: { ...INVOICE, external_number: 'GIB-1' } })) }) as unknown as typeof fetch
+    const inv = await new InvoiceClient({ base_url: 'http://i.test/api', fetch: f }).setExternalNumber('i1', 'GIB-1')
+    expect(seen).toEqual([{ method: 'PUT', url: 'http://i.test/api/invoices/i1/external-number', body: { external_number: 'GIB-1' } }])
+    expect(inv.external_number).toBe('GIB-1')
+  })
+
   it('list sends every filter, several payment statuses comma-separated', async () => {
     sent.length = 0
     await c().list({ status: 'finalized', payment_status: ['unpaid', 'partially_paid'], overdue: true, source: 'stripe', fiscal_status: 'queued', customer_id: 'c1', limit: 5 })

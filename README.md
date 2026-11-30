@@ -40,6 +40,7 @@ under `/api`.
 | `GET` `PUT` `DELETE` | `/settings/numbering` | `invoice.read` / `invoice.configure` — the numbering series |
 | `PUT` | `/invoices/mirror` | `invoice.mirror` — keep a provider's document as an invoice (create or replace) |
 | `PUT` | `/invoices/:ref/fiscal` | `invoice.fiscal_update` — record the invoice's state with a tax system |
+| `PUT` | `/invoices/:ref/external-number` | `invoice.fiscal_update` — the number another system gave an issued invoice, once |
 | `POST` | `/invoices` | `invoice.write` — create a draft (resolves the customer) |
 | `PATCH` | `/invoices/:ref` | `invoice.write` — edit a draft |
 | `POST` | `/invoices/:ref/finalize` | `invoice.finalize` — assign number + freeze |
@@ -69,7 +70,7 @@ the same person's session, read-only token and agent get different answers.
 | `invoice.record_payment` | member | write | recording money received |
 | `invoice.void` | member | write | cancelling an issued invoice |
 | `invoice.mirror` | member | write | the mirror upsert (stripe-service, a person's hand-entered documents) |
-| `invoice.fiscal_update` | admin | write | the fiscal state; nobody gets it by being able to write |
+| `invoice.fiscal_update` | admin | write | the fiscal state, and the external number of an issued invoice; nobody gets it by being able to write |
 | `invoice.configure` | admin | write | the numbering series |
 
 A read-only credential (a read-only API token, an agent or key with read access) can read and never write. A service token
@@ -142,6 +143,23 @@ no refs, `{}`, no tax, no fiscal state). Rolling back to 1.0 leaves mirrors unre
   its number (it was issued) and the series does not reuse it, which is what a legal sequence wants. Tests hammer concurrent finalizes.
   The series' `digits` bound the counter: past them a finalize is `409 series_exhausted`.
 
+### The number of an invoice already issued (1.2.1)
+
+An invoice entered or issued before the other system (the e-Arşiv / GİB portal, say) has numbered it gets that number
+afterwards with `PUT /invoices/:ref/external-number`, body `{ external_number }`. It is fiscal identity, so it takes
+`invoice.fiscal_update`; `PATCH` stays closed on an issued invoice.
+
+- Only a **finalized or paid** invoice of source `local` or `manual`, and only **once**. `409 use_update` for a draft (set it
+  by `PATCH` or at finalize), `409 void`, `409 mirrored` for a `stripe` mirror, `409 external_number_set` if it already has a
+  different one. The same number again answers `200` and writes nothing.
+- Same shape and uniqueness as on create (`409 external_number_taken`; of two invoices asking for one number at once, one wins).
+- It only records `external_number`: **`number`, `number_text` and the series stay as issued** (a manual mirror keeps both null).
+- **A mistaken number is not corrected here.** Correct it as any issued document: void the invoice and issue it again (a paid
+  invoice, or one with payments, cannot be voided yet, so check the number before you send it). A manual mirror is voided by
+  the mirror upsert.
+
+Event: `InvoiceExternalNumberSet { external_number, at }`, audited like the rest; old events fold unchanged.
+
 ## Writes decide on the version they write
 
 Every write reads the stream's version first and the invoice second, then emits at that version: a competing write is either seen
@@ -188,8 +206,8 @@ with the fallback) and after org-service, which must know how to register apps.
 ## MCP tools
 
 `@baseworks/invoice/mcp` exports `invoiceTools()` for an MCP server built with `@baseworks/mcp` (`invoice_list`,
-`invoice_get`, `invoice_transactions`, `invoice_create`, `invoice_update`, `invoice_finalize`, `invoice_record_payment`,
-`invoice_void`). See the [client README](./clients/ts/README.md). mcp-service has not composed them yet.
+`invoice_get`, `invoice_numbering`, `invoice_transactions`, `invoice_create`, `invoice_update`, `invoice_finalize`,
+`invoice_set_external_number`, `invoice_record_payment`, `invoice_configure_numbering`, `invoice_void`). See the [client README](./clients/ts/README.md). mcp-service has not composed them yet.
 
 ## Tests
 

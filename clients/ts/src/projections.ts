@@ -56,6 +56,9 @@ export const readInvoices = defineProjection('invoices', InvoiceEvents, (on) => 
   InvoiceVoided: on.InvoiceVoided.upsert(() => ({
     status: 'void',
   })),
+  InvoiceExternalNumberSet: on.InvoiceExternalNumberSet.upsert((e) => ({
+    external_number: e.external_number,
+  })),
   // The provider's whole document. `number` is 0 and stays 0: a mirror has no number of the organization's own.
   InvoiceMirrored: on.InvoiceMirrored.upsert((e) => ({
     source: e.source,

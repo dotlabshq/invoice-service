@@ -472,5 +472,17 @@ describe('8. 1.2.0: the numbering series and the external number, through the re
     expect(dup.body['error']).toBe('external_number_taken')
     expect((await inv('GET', '/invoices?external_number=PORTAL-9', { token: memberTok, org: 'acme' })).body['invoices']).toHaveLength(1)
     expect((await issue()).number_text).toBe('BSF2026000000150') // the external number did not advance the series
+
+    // 1.2.1: the portal number of an already issued invoice, once, with the fiscal permission
+    const issued = await issue()
+    const path = `/invoices/${issued.id}/external-number`
+    const noPerm = await inv('PUT', path, { token: memberTok, org: 'acme', body: { external_number: 'GIB-1' } })
+    expect(noPerm.status).toBe(403)
+    expect(noPerm.body).toMatchObject({ permission: 'invoice.fiscal_update' })
+    const ok = await inv('PUT', path, { token: adminTok, org: 'acme', body: { external_number: 'GIB-1' } })
+    expect(ok.status).toBe(200)
+    expect(ok.body['invoice']).toMatchObject({ external_number: 'GIB-1', number_text: issued.number_text })
+    const setEv = (await eventsIn(A.id)).find((e) => e.type === 'InvoiceExternalNumberSet')!
+    expect(setEv.actor).toBe(`user:${P.dan.id}`)
   })
 })

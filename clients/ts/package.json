@@ -1,6 +1,6 @@
 {
   "name": "@baseworks/invoice",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Invoice capability: typed HTTP client, event catalog, projections, and CLI plugin for invoice-service (AR ledger). Contract-first, versioned with the service.",
   "type": "module",
   "publishConfig": {

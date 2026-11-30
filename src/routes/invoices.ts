@@ -34,6 +34,7 @@ const UpdateSchema = z.object({
 }).refine((d) => d.customer_id !== undefined || d.lines !== undefined || d.metadata !== undefined || d.external_number !== undefined, { message: 'Provide customer_id, lines, metadata and/or external_number' })
 
 const FinalizeSchema = z.object({ issued_at: z.number().int().optional(), due_at: z.number().int().optional(), external_number: z.string().min(1).max(64).optional() })
+const ExternalNumberSchema = z.object({ external_number: z.string().min(1).max(64) })
 const NumberingSchema = z.object({ prefix: z.string(), digits: z.number().int(), yearly: z.boolean(), next: z.number().int().optional(), time_zone: z.string().min(1).max(64).optional() })
 const PaymentSchema = z.object({ amount_cents: z.number().int().positive(), method: z.string().optional(), reference: z.string().optional(), payment_id: z.string().min(1).max(200).optional() })
 const VoidSchema = z.object({ reason: z.string().optional() })
@@ -246,6 +247,13 @@ export function invoicesRouter(store: Store, orgBaseUrl: string, org: OrgAccess,
   // `invoice.fiscal_update` (the accounting product's e-invoicing extension) says.
   app.put('/invoices/:ref/fiscal', permit(org, 'invoice.fiscal_update'), zValidator('json', FiscalSchema), async (c) => {
     const invoice = await store.setFiscal(orgOf(c), c.req.param('ref'), c.req.valid('json'), auditOf(c, { org_id: orgOf(c) })).catch(fail)
+    return c.json({ invoice })
+  })
+
+  // The number another system gave an invoice already issued, once. Fiscal identity: it takes the fiscal permission, and
+  // editing an issued invoice stays closed.
+  app.put('/invoices/:ref/external-number', permit(org, 'invoice.fiscal_update'), zValidator('json', ExternalNumberSchema), async (c) => {
+    const invoice = await store.setExternalNumber(orgOf(c), c.req.param('ref'), c.req.valid('json').external_number, auditOf(c, { org_id: orgOf(c) })).catch(fail)
     return c.json({ invoice })
   })
 

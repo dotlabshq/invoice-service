@@ -2,6 +2,21 @@
 
 invoice-service and `@baseworks/invoice` are versioned together.
 
+## 1.2.1
+
+An invoice issued elsewhere (the e-Arşiv / GİB portal) gets its number after it is finalized. Additive.
+
+- **`PUT /invoices/:ref/external-number`** `{ external_number }`, needs `invoice.fiscal_update`: once, on a finalized or paid
+  invoice of source `local` or `manual` without one. `409 use_update` (draft), `409 external_number_set`, `409 void`,
+  `409 mirrored` (`stripe`), `409 external_number_taken`; the same number again is `200` and writes nothing. `number`,
+  `number_text` and the series are not touched. A wrong number is corrected by void and re-issue only.
+- Event `InvoiceExternalNumberSet`. Client `setExternalNumber(ref, external_number)`, CLI `invoices set-external-number`,
+  MCP tool `invoice_set_external_number` (write, `invoice.fiscal_update`); capability `set-external-number`.
+- **Fixed (1.2.0):** two concurrent writes could both give existing invoices the same `external_number` (draft `PATCH` or
+  finalize): a claim whose invoice did not hold the number *yet* was taken over at once. A claim now records the invoice
+  version its write emits at (`ExternalNumberClaimed.invoice_version`) and is waited for while that write is in flight.
+- A create or `PATCH` refused for bad metadata no longer claims the external number first.
+
 ## 1.2.0
 
 From tallyroll's first real use (request 2026-11-21, item 1): an organization continues an existing e-Fatura series. Additive.

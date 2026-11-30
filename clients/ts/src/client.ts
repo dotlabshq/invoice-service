@@ -199,6 +199,15 @@ export class InvoiceClient {
     const { invoice } = await this.api<{ invoice: Invoice }>('PUT', `/invoices/${ref}/fiscal`, input)
     return oldNamesOnInvoice(invoice)
   }
+  /**
+   * Record the number another system gave an invoice that is already finalized or paid (the e-Arşiv / GİB portal's).
+   * Once: the same number again changes nothing, another one is `409 external_number_set`. Needs `invoice.fiscal_update`.
+   * A draft is `409 use_update`.
+   */
+  async setExternalNumber(ref: string, external_number: string): Promise<Invoice> {
+    const { invoice } = await this.api<{ invoice: Invoice }>('PUT', `/invoices/${ref}/external-number`, { external_number })
+    return oldNamesOnInvoice(invoice)
+  }
   async finalize(ref: string, input: FinalizeInvoiceInput = {}): Promise<Invoice> {
     const { invoice } = await this.api<{ invoice: Invoice }>('POST', `/invoices/${ref}/finalize`, newNamesOnFinalize(input))
     return oldNamesOnInvoice(invoice)

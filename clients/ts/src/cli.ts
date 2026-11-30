@@ -13,8 +13,8 @@ import type { ApiClient } from '@baseworks/cli/client'
  *
  * Usage: `dtab invoices` (list) · `inv` alias · `invoices create --customer <ref>
  *        --currency USD --line "Consulting|10|150.00"` · `invoices get <ref>` ·
- *        `invoices finalize <ref>` · `invoices pay <ref> --amount 150.00` ·
- *        `invoices void <ref>`
+ *        `invoices finalize <ref>` · `invoices set-external-number <ref> <number>` ·
+ *        `invoices pay <ref> --amount 150.00` · `invoices void <ref>`
  */
 export interface InvoiceCliDeps {
   http: ApiClient
@@ -230,6 +230,16 @@ export function buildInvoiceCommand(deps: InvoiceCliDeps): Command {
         const res = await http.post<{ invoice: InvoiceRow }>(`/invoices/${ref}/finalize`, body).catch(die)
         success(`Invoice finalized: ${NUMBER_COL(res.invoice.number_text)}`)
         kv([['id', res.invoice.short_id], ['number', NUMBER_COL(res.invoice.number_text)], ['total', fmtMoney(res.invoice.total_cents, res.invoice.currency)], ['balance', fmtMoney(res.invoice.balance_cents, res.invoice.currency)]])
+      }),
+  )
+
+  cmd.addCommand(
+    new Command('set-external-number').argument('<ref>', 'id or short_id').argument('<number>', 'the number the other system gave it (up to 64 characters)')
+      .description('Record the portal number of an already finalized or paid invoice, ONCE (needs `invoice.fiscal_update`). A wrong one is not corrected: void and re-issue.')
+      .action(async (ref: string, number: string) => {
+        const res = await http.api<{ invoice: InvoiceRow }>('PUT', `/invoices/${ref}/external-number`, { external_number: number }).catch(die)
+        success(`External number set: ${res.invoice.external_number}`)
+        kv([['id', res.invoice.short_id], ['status', res.invoice.status], ['number', NUMBER_COL(res.invoice.number_text)], ['external_number', res.invoice.external_number ?? '']])
       }),
   )
 

@@ -152,6 +152,21 @@ describe('dtab invoices (numbers)', () => {
     expect(list.stdout).toContain('BSF2026000000148')
   })
 
+  it('set-external-number puts the number on an issued invoice, through either name of the group', async () => {
+    let body: unknown
+    server.use(http.put(`${TEST_BASE}/invoices/inv9x2/external-number`, async ({ request }) => {
+      body = await request.json()
+      return HttpResponse.json({ invoice: { ...FINAL, external_number: 'GIB2026000000001' } })
+    }))
+    for (const group of ['invoices', 'invoice']) {
+      body = undefined
+      const r = await run([group, 'set-external-number', 'inv9x2', 'GIB2026000000001'])
+      expect(r.exitCode).toBe(0)
+      expect(body).toEqual({ external_number: 'GIB2026000000001' })
+      expect(r.stdout).toContain('GIB2026000000001')
+    }
+  })
+
   it('numbering shows the series, sets it, clears it', async () => {
     mocks.mockGet('/settings/numbering', { numbering: { prefix: 'BSF', digits: 9, yearly: true, next: 149, next_text: 'BSF2026000000149', updated_at: 1 } })
     const shown = await run(['invoices', 'numbering'])

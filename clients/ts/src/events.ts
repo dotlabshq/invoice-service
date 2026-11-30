@@ -85,6 +85,12 @@ export const InvoiceEvents = defineAggregate('invoice', {
     reason: z.string(),
     at: z.number().int(),
   }),
+  // 1.2.1. The number another system gave an invoice that was already issued (the e-Arşiv / GİB portal's), set once.
+  // `number`, `number_text` and the series are not touched.
+  InvoiceExternalNumberSet: z.object({
+    external_number: z.string().min(1),
+    at: z.number().int(),
+  }),
   // 1.1.0. The provider's document, whole (absolute values like every event here), by (system, external id): the
   // first one creates the invoice, the next ones replace it. A mirror never takes a number: `number` stays 0.
   InvoiceMirrored: z.object({
@@ -138,7 +144,9 @@ export const NumberingEvents = defineAggregate('numbering', {
   NumberingCleared: z.object({ at: z.number().int() }),
   NumberClaimed: z.object({ invoice_id: z.string().min(1), series_key: z.string(), number: z.number().int(), at: z.number().int() }),
   NumberReleased: z.object({ invoice_id: z.string().min(1), at: z.number().int() }),
-  ExternalNumberClaimed: z.object({ external_number: z.string().min(1), invoice_id: z.string().min(1), at: z.number().int() }),
+  // `invoice_version` (1.2.1): the version of the invoice's stream the claiming write emits at. While the stream is still
+  // there, that write is in flight. Absent from claims written before.
+  ExternalNumberClaimed: z.object({ external_number: z.string().min(1), invoice_id: z.string().min(1), invoice_version: z.number().int().optional(), at: z.number().int() }),
 })
 
 export const FISCAL_STATUSES = ['not_submitted', 'queued', 'submitted', 'accepted', 'rejected', 'cancelled'] as const

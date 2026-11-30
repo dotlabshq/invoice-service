@@ -40,7 +40,8 @@ export const INVOICE_ACTIONS = {
   'invoice.void': { min_role: 'member', access: 'write' },
   // Keeping a copy of a document issued elsewhere (Stripe's invoice, a paper one): the mirror upsert.
   'invoice.mirror': { min_role: 'member', access: 'write' },
-  // Recording where the invoice stands with a tax system. Its own action: nobody gets it by being able to write.
+  // Recording where the invoice stands with a tax system, and the number another system gave an invoice already issued.
+  // Its own action: nobody gets it by being able to write.
   'invoice.fiscal_update': { min_role: 'admin', access: 'write' },
   // The organization's numbering series. Its own action: it decides what the legal numbers look like from now on.
   'invoice.configure': { min_role: 'admin', access: 'write' },

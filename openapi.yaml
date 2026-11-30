@@ -57,6 +57,10 @@ info:
     characters, unique among the organization's non-void invoices): then it IS the
     invoice's number and the series does not advance.
 
+    **The number of an issued invoice (1.2.1).** One finalized or paid without an
+    `external_number` gets it once through `PUT /invoices/{ref}/external-number`
+    (`invoice.fiscal_update`); `number` and `number_text` stay as issued.
+
     **Fiscal state (1.1.0).** `fiscal` says where an invoice stands with a tax
     system. It changes only through `PUT /invoices/{ref}/fiscal`, which needs
     `invoice.fiscal_update`. This service sends nothing to any tax system: a
@@ -298,6 +302,40 @@ paths:
                   invoice: { $ref: "#/components/schemas/Invoice" }
         "403": { description: forbidden — `invoice.fiscal_update` is missing }
         "409": { description: not_finalized, or invalid_fiscal_transition }
+
+  /invoices/{ref}/external-number:
+    parameters:
+      - { name: ref, in: path, required: true, schema: { type: string } }
+    put:
+      tags: [invoices]
+      summary: Record the number another system gave an issued invoice, once
+      description: |
+        Needs `invoice.fiscal_update`. A finalized or paid invoice of source `local` or `manual` that has no
+        `external_number` yet (the e-Arşiv / GİB portal numbers it after it is entered). The same number again answers
+        200 and writes nothing. Only `external_number` changes: `number`, `number_text` and the numbering series stay as
+        issued. A mistaken number is not corrected here: void the invoice and issue it again.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [external_number]
+              properties:
+                external_number: { type: string, minLength: 1, maxLength: 64, description: No leading or trailing spaces. Unique among the organization's non-void invoices. }
+      responses:
+        "200":
+          description: The invoice
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  invoice: { $ref: "#/components/schemas/Invoice" }
+        "400": { description: bad_external_number, or an invalid body }
+        "403": { description: forbidden — `invoice.fiscal_update` is missing }
+        "404": { description: not_found }
+        "409": { description: "use_update (a draft), void, mirrored (a stripe mirror), external_number_set, external_number_taken, or conflict (retry)" }
 
   /invoices/{ref}:
     parameters:

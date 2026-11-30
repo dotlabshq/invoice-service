@@ -93,6 +93,17 @@ await invoices.list({ external_number: 'PORTAL-77' })           // exact
 CLI: `invoices numbering`, `invoices numbering set --prefix BSF --digits 9 --yearly --time-zone Europe/Istanbul --next 148`, `invoices numbering clear`;
 `invoices create|finalize --number <external>`; `invoices --external-number <n>`; the NO column shows the printed number.
 
+### 1.2.1: the number of an invoice already issued
+
+```ts
+// once, on a finalized or paid invoice (the e-Arşiv / GİB portal's number); needs invoice.fiscal_update
+await invoices.setExternalNumber(id, 'GIB2026000000001')
+```
+
+CLI: `invoices set-external-number <ref> <number>`. A draft is `409 use_update`, a void invoice `409 void`, a Stripe mirror
+`409 mirrored`, another number `409 external_number_set`; the same one changes nothing. A wrong number is not corrected:
+void and re-issue. Needs **invoice-service 1.2.1**.
+
 ### Deprecated names
 
 Until 0.3.0 the client and the service spoke camelCase. A caller that has not moved (billing-service, stripe-service, apps)
@@ -138,12 +149,13 @@ optional peer.
 | `invoice_list`, `invoice_get`, `invoice_transactions` | read | `invoice.read` |
 | `invoice_create`, `invoice_update` (drafts only) | write | `invoice.write` |
 | `invoice_finalize` (irreversible) | write | `invoice.finalize` |
+| `invoice_set_external_number` (one-time) | write | `invoice.fiscal_update` |
 | `invoice_numbering` | read | `invoice.read` |
 | `invoice_configure_numbering` | write | `invoice.configure` |
 | `invoice_record_payment` | write | `invoice.record_payment` |
-
-`invoice_create` and `invoice_finalize` take `external_number`; `invoice_list` takes the same filters as the client (`external_number` too); `invoice_record_payment` takes `payment_id`. There is no tool for the mirror upsert or the fiscal state: those are for services and for the tax-system extension.
 | `invoice_void` (irreversible) | write | `invoice.void` |
+
+`invoice_create` and `invoice_finalize` take `external_number`; `invoice_list` takes the same filters as the client (`external_number` too); `invoice_record_payment` takes `payment_id`. There is no tool for the mirror upsert or the fiscal state: those are for services and for the tax-system extension. `invoice_set_external_number` takes the fiscal permission, as that is fiscal identity.
 
 A tool is a thin wrapper over the same client, so it can never do what the API would refuse, and `permission` is the name
 the service registered with org-service, used to hide a tool from somebody who may not use it. Money is integer cents; a
