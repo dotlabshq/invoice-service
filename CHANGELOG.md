@@ -2,6 +2,11 @@
 
 invoice-service and `@baseworks/invoice` are versioned together.
 
+## 1.2.2
+
+- `@baseworks/invoice` takes `@baseworks/mcp` 0.3.0: every `invoice_*` MCP tool refuses an unknown argument, top-level and nested,
+  with a "did you mean" message, where it used to drop it. No API or tool change otherwise; the service code is unchanged.
+
 ## 1.2.1
 
 An invoice issued elsewhere (the e-Arşiv / GİB portal) gets its number after it is finalized. Additive.
