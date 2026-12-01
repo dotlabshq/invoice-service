@@ -13,7 +13,7 @@
  * give a model drafts and not the books.
  */
 import { z } from 'zod'
-import { defineTool, type McpTool } from '@baseworks/mcp'
+import { defineTool, encodeCursor, pageArgs, withPaging, type McpTool } from '@baseworks/mcp'
 import type { FiscalStatus, InvoiceClient, InvoiceSource, PaymentStatus } from './client.js'
 
 /** What `ctx.clients` must hold for these tools. */
@@ -30,6 +30,18 @@ const Line = z.object({
 
 const customer_id = z.string().min(1).describe('The customer: its id, short id or external id in the customer directory (see customers_list). It must exist.')
 
+const PAGED = 'Paged: at most `limit` (default 100, max 500); when `next` is not null there is more: call again with the same filters and `cursor: next`.'
+/** `offset` is the input from before paging by cursor, kept for one release. */
+const Offset = z.number().int().min(0).optional().describe('Deprecated: use `cursor`. How many to skip; not together with `cursor`.')
+function pageOf(a: { limit?: number | undefined; cursor?: string | undefined; offset?: number | undefined }): { limit: number; offset: number } {
+  if (a.offset === undefined) return pageArgs(a)
+  if (a.cursor !== undefined) {
+    throw Object.assign(new Error('give `cursor` or `offset`, not both: `offset` is deprecated, pass the `next` of the previous page as `cursor`'), { code: 'bad_request', status: 400 })
+  }
+  return { limit: pageArgs({ limit: a.limit }).limit, offset: a.offset }
+}
+const nextOf = (next_offset: number | null | undefined) => (next_offset == null ? null : encodeCursor(next_offset))
+
 export function invoiceTools(): McpTool<InvoiceMcpClients>[] {
   return [
     defineTool({
@@ -38,8 +50,9 @@ export function invoiceTools(): McpTool<InvoiceMcpClients>[] {
       description:
         'Lists the organization\'s invoices, newest first. Narrow with `status`: draft (being prepared, no number yet), finalized (issued, owed), paid or void. ' +
         'Each invoice has its totals, the amount paid, the `balance_cents` still owed and a `payment_status` (unpaid, partially_paid, paid; not_due for a draft or void invoice), so the answer to "what is unpaid" is one call: ' +
-        'filter with `payment_status`, `overdue`, `source`, `fiscal_status`, `customer_id` and `external_number` (exact: find the invoice a number belongs to); filters combine. Money is integer cents. Returns `{ invoices }`. Read only.',
-      input: z.object({
+        'filter with `payment_status`, `overdue`, `source`, `fiscal_status`, `customer_id` and `external_number` (exact: find the invoice a number belongs to); filters combine. Money is integer cents. Returns `{ invoices, next }`. ' +
+        `${PAGED} Read only.`,
+      input: z.object(withPaging(z, {
         status: z.enum(['draft', 'finalized', 'paid', 'void']).optional().describe('Only invoices in this status.'),
         payment_status: z.array(z.enum(['unpaid', 'partially_paid', 'paid', 'not_due'])).min(1).optional().describe('Only invoices in one of these payment states. `unpaid` and `partially_paid` are what is still owed; `not_due` is a draft or void invoice.'),
         overdue: z.boolean().optional().describe('true: only what is owed and past its due date.'),
@@ -47,19 +60,20 @@ export function invoiceTools(): McpTool<InvoiceMcpClients>[] {
         fiscal_status: z.enum(['not_submitted', 'queued', 'submitted', 'accepted', 'rejected', 'cancelled']).optional().describe('Only invoices in this state with a tax system.'),
         customer_id: z.string().optional().describe('Only this customer\'s invoices: the customer\'s id.'),
         external_number: z.string().optional().describe('Only the invoice with this exact external number (the number another system gave it).'),
-        limit: z.number().int().min(1).max(100).optional().describe('Page size, 1 to 100 (default 25).'),
-        offset: z.number().int().min(0).optional().describe('How many to skip, for the next page.'),
-      }),
+        offset: Offset,
+      })),
       access: 'read',
       permission: 'invoice.read',
-      run: async (ctx: { clients: InvoiceMcpClients }, a: { status?: string; payment_status?: PaymentStatus[]; overdue?: boolean; source?: InvoiceSource; fiscal_status?: FiscalStatus; customer_id?: string; external_number?: string; limit?: number; offset?: number }) => ({
-        invoices: await ctx.clients.invoice.list({
-          limit: a.limit ?? 25,
-          ...(a.offset ? { offset: a.offset } : {}), ...(a.status ? { status: a.status } : {}),
+      run: async (ctx: { clients: InvoiceMcpClients }, a: { status?: string; payment_status?: PaymentStatus[]; overdue?: boolean; source?: InvoiceSource; fiscal_status?: FiscalStatus; customer_id?: string; external_number?: string; limit?: number; cursor?: string; offset?: number }) => {
+        const page = pageOf(a)
+        const res = await ctx.clients.invoice.listPage({
+          limit: page.limit,
+          ...(page.offset ? { offset: page.offset } : {}), ...(a.status ? { status: a.status } : {}),
           ...(a.payment_status ? { payment_status: a.payment_status } : {}), ...(a.overdue !== undefined ? { overdue: a.overdue } : {}),
           ...(a.source ? { source: a.source } : {}), ...(a.fiscal_status ? { fiscal_status: a.fiscal_status } : {}), ...(a.customer_id ? { customer_id: a.customer_id } : {}), ...(a.external_number ? { external_number: a.external_number } : {}),
-        }),
-      }),
+        })
+        return { invoices: res.invoices, next: nextOf(res.next_offset) }
+      },
     }),
 
     defineTool({
@@ -92,19 +106,20 @@ export function invoiceTools(): McpTool<InvoiceMcpClients>[] {
       title: 'List payments',
       description:
         'The money ledger: one entry per payment recorded, newest first. Give `ref` for one invoice\'s payments, or leave it out for every payment of the organization. ' +
-        'Each entry says the invoice number, the customer, the amount in cents, the method and the reference. Read only.',
-      input: z.object({
+        'Each entry says the invoice number, the customer, the amount in cents, the method and the reference. ' +
+        `${PAGED} Read only.`,
+      input: z.object(withPaging(z, {
         ref: REF.optional().describe('An invoice id or short id; leave out for the whole organization.'),
-        limit: z.number().int().min(1).max(100).optional().describe('Page size when listing the whole organization, 1 to 100 (default 25).'),
-        offset: z.number().int().min(0).optional(),
-      }),
+        offset: Offset,
+      })),
       access: 'read',
       permission: 'invoice.read',
-      run: async (ctx: { clients: InvoiceMcpClients }, a: { ref?: string; limit?: number; offset?: number }) => ({
-        transactions: a.ref
-          ? await ctx.clients.invoice.invoiceTransactions(a.ref)
-          : await ctx.clients.invoice.transactions({ limit: a.limit ?? 25, ...(a.offset ? { offset: a.offset } : {}) }),
-      }),
+      run: async (ctx: { clients: InvoiceMcpClients }, a: { ref?: string; limit?: number; cursor?: string; offset?: number }) => {
+        const page = pageOf(a)
+        const q = { limit: page.limit, ...(page.offset ? { offset: page.offset } : {}) }
+        const res = a.ref ? await ctx.clients.invoice.invoiceTransactionsPage(a.ref, q) : await ctx.clients.invoice.transactionsPage(q)
+        return { transactions: res.transactions, next: nextOf(res.next_offset) }
+      },
     }),
 
     defineTool({

@@ -136,6 +136,7 @@ paths:
               schema:
                 type: object
                 properties:
+                  next_offset: { type: [integer, "null"], description: "Where the next page starts (pass as `offset`); null on the last page." }
                   invoices:
                     type: array
                     items: { $ref: "#/components/schemas/Invoice" }
@@ -426,6 +427,9 @@ paths:
       tags: [invoices]
       summary: What has been paid against this invoice
       description: Needs `invoice.read`.
+      parameters:
+        - { name: limit, in: query, schema: { type: integer, default: 100, maximum: 1000 } }
+        - { name: offset, in: query, schema: { type: integer, default: 0, minimum: 0 }, description: Where the page starts; the previous page's `next_offset`. }
       responses:
         "200":
           description: Payments
@@ -434,6 +438,7 @@ paths:
               schema:
                 type: object
                 properties:
+                  next_offset: { type: [integer, "null"], description: "Where the next page starts (pass as `offset`); null on the last page." }
                   transactions:
                     type: array
                     items: { $ref: "#/components/schemas/Transaction" }
@@ -518,6 +523,7 @@ paths:
               schema:
                 type: object
                 properties:
+                  next_offset: { type: [integer, "null"], description: "Where the next page starts (pass as `offset`); null on the last page." }
                   transactions:
                     type: array
                     items: { $ref: "#/components/schemas/Transaction" }

@@ -1,3 +1,4 @@
+import { pageOf, pageQuery } from '../lib/paging.js'
 import { Hono } from 'hono'
 import { zValidator } from '@hono/zod-validator'
 import { z } from 'zod'
@@ -142,8 +143,7 @@ export function invoicesRouter(store: Store, orgBaseUrl: string, org: OrgAccess,
   }
 
   app.get('/invoices', permit(org, 'invoice.read'), async (c) => {
-    const limit = Math.min(parseInt(c.req.query('limit') ?? '50', 10) || 50, 500)
-    const offset = parseInt(c.req.query('offset') ?? '0', 10) || 0
+    const { limit, offset } = pageQuery((n) => c.req.query(n), 50, 500)
     const status = c.req.query('status')
     // Filters combine with AND. A value that names nothing is a 400, not an empty list.
     const bad = (name: string, allowed: readonly string[]) => c.json({ error: `invalid_${name}`, message: `${name} is one of ${allowed.join(', ')}` }, 400)
@@ -158,9 +158,9 @@ export function invoicesRouter(store: Store, orgBaseUrl: string, org: OrgAccess,
     if (fiscal && !(FISCAL_STATUSES as readonly string[]).includes(fiscal)) return bad('fiscal_status', FISCAL_STATUSES)
     const customer_id = c.req.query('customer_id')
     const external_number = c.req.query('external_number')
-    return c.json({
-      invoices: await store.listInvoices(orgOf(c), {
-        limit, offset,
+    const page = pageOf(
+      await store.listInvoices(orgOf(c), {
+        limit: limit + 1, offset,
         ...(status ? { status } : {}),
         ...(payment_status.length ? { payment_status: payment_status as never } : {}),
         ...(overdue === 'true' ? { overdue: true } : {}),
@@ -169,7 +169,9 @@ export function invoicesRouter(store: Store, orgBaseUrl: string, org: OrgAccess,
         ...(customer_id ? { customer_id } : {}),
         ...(external_number ? { external_number } : {}),
       }),
-    })
+      limit, offset,
+    )
+    return c.json({ invoices: page.rows, next_offset: page.next_offset })
   })
 
   // The organization's numbering series (1.2.0): `{ prefix, digits, yearly, next }`, null while it has none and numbers
@@ -185,9 +187,9 @@ export function invoicesRouter(store: Store, orgBaseUrl: string, org: OrgAccess,
   // The transaction ledger (all org money movements). Registered before the
   // /:ref route so `transactions` isn't captured as an invoice ref.
   app.get('/transactions', permit(org, 'invoice.read'), async (c) => {
-    const limit = Math.min(parseInt(c.req.query('limit') ?? '100', 10) || 100, 1000)
-    const offset = parseInt(c.req.query('offset') ?? '0', 10) || 0
-    return c.json({ transactions: await store.listTransactions(orgOf(c), { limit, offset }) })
+    const { limit, offset } = pageQuery((n) => c.req.query(n), 100, 1000)
+    const page = pageOf(await store.listTransactions(orgOf(c), { limit: limit + 1, offset }), limit, offset)
+    return c.json({ transactions: page.rows, next_offset: page.next_offset })
   })
 
   app.get('/invoices/:ref', permit(org, 'invoice.read'), async (c) => {
@@ -200,7 +202,9 @@ export function invoicesRouter(store: Store, orgBaseUrl: string, org: OrgAccess,
   app.get('/invoices/:ref/payments', permit(org, 'invoice.read'), async (c) => {
     const invoice = await store.getInvoice(orgOf(c), c.req.param('ref'))
     if (!invoice) return c.json({ error: 'not_found', message: 'Invoice not found' }, 404)
-    return c.json({ transactions: await store.listTransactions(orgOf(c), { invoice_id: invoice.id }) })
+    const { limit, offset } = pageQuery((n) => c.req.query(n), 100, 1000)
+    const page = pageOf(await store.listTransactions(orgOf(c), { invoice_id: invoice.id, limit: limit + 1, offset }), limit, offset)
+    return c.json({ transactions: page.rows, next_offset: page.next_offset })
   })
 
   // The provider's document, whole: creates the invoice or replaces it (workspace: one record per invoice, whatever its source).

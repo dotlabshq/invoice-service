@@ -35,7 +35,7 @@ under `/api`.
 
 | Method | Path | Needs |
 |---|---|---|
-| `GET` | `/invoices` | `invoice.read` — list, every row with its `payment_status` (`?status`, `?payment_status=unpaid,partially_paid`, `?overdue=true`, `?source=`, `?fiscal_status=`, `?customer_id=`, `?external_number=`, `?limit&offset`; filters combine with AND) |
+| `GET` | `/invoices` | `invoice.read` — list, every row with its `payment_status` (`?status`, `?payment_status=unpaid,partially_paid`, `?overdue=true`, `?source=`, `?fiscal_status=`, `?customer_id=`, `?external_number=`, `?limit&offset`, answers `next_offset`; filters combine with AND). `/transactions` and `/invoices/:ref/payments` take `limit&offset` and answer `next_offset` too |
 | `GET` | `/invoices/:ref` | `invoice.read` — one invoice (lines, totals, balance, `payments`) |
 | `GET` `PUT` `DELETE` | `/settings/numbering` | `invoice.read` / `invoice.configure` — the numbering series |
 | `PUT` | `/invoices/mirror` | `invoice.mirror` — keep a provider's document as an invoice (create or replace) |

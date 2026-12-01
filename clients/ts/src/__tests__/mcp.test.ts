@@ -8,7 +8,7 @@ import { invoiceTools } from '../mcp.js'
 
 const calls: Array<[string, ...unknown[]]> = []
 const fake = {
-  list: async (o: unknown) => { calls.push(['list', o]); return [{ id: 'i1' }] },
+  listPage: async (o: unknown) => { calls.push(['listPage', o]); return { invoices: [{ id: 'i1' }], next_offset: null } },
   get: async (ref: string) => { calls.push(['get', ref]); if (ref === 'gone') throw new InvoiceError(404, 'not_found', 'Invoice not found'); return { id: 'i2', short_id: ref } },
   create: async (a: unknown) => { calls.push(['create', a]); return { id: 'new', ...(a as object) } },
   update: async (ref: string, a: unknown) => { calls.push(['update', ref, a]); return { id: ref } },
@@ -18,8 +18,8 @@ const fake = {
   getNumbering: async () => { calls.push(['getNumbering']); return { prefix: 'BSF', digits: 9, yearly: true, next: 149, next_text: 'BSF2026000000149', updated_at: 1 } },
   setExternalNumber: async (ref: string, external_number: string) => { calls.push(['setExternalNumber', ref, external_number]); return { id: ref, external_number } },
   setNumbering: async (a: unknown) => { calls.push(['setNumbering', a]); return { ...(a as object), next: 1, next_text: 'x', updated_at: 2 } },
-  transactions: async (o: unknown) => { calls.push(['transactions', o]); return [{ id: 't1' }] },
-  invoiceTransactions: async (ref: string) => { calls.push(['invoiceTransactions', ref]); return [{ id: 't2' }] },
+  transactionsPage: async (o: unknown) => { calls.push(['transactionsPage', o]); return { transactions: [{ id: 't1' }], next_offset: null } },
+  invoiceTransactionsPage: async (ref: string, o: unknown) => { calls.push(['invoiceTransactionsPage', ref, o]); return { transactions: [{ id: 't2' }], next_offset: null } },
 }
 
 async function session(over: Partial<Parameters<typeof runStdio>[0]> = {}) {
@@ -80,7 +80,7 @@ describe('through a real MCP client', () => {
   it('list: the filters reach the client; payment_status is a list', async () => {
     const c = await session()
     await c.callTool({ name: 'invoice_list', arguments: { payment_status: ['unpaid', 'partially_paid'], overdue: true, source: 'stripe', fiscal_status: 'queued', customer_id: 'c1' } })
-    expect(calls).toEqual([['list', { limit: 25, payment_status: ['unpaid', 'partially_paid'], overdue: true, source: 'stripe', fiscal_status: 'queued', customer_id: 'c1' }]])
+    expect(calls).toEqual([['listPage', { limit: 100, payment_status: ['unpaid', 'partially_paid'], overdue: true, source: 'stripe', fiscal_status: 'queued', customer_id: 'c1' }]])
     for (const bad of [{ payment_status: [] }, { payment_status: ['late'] }, { source: 'paypal' }]) expect(await refused(c, 'invoice_list', bad), JSON.stringify(bad)).toBeTruthy()
   })
 
@@ -106,7 +106,7 @@ describe('through a real MCP client', () => {
     await c.callTool({ name: 'invoice_create', arguments: args })
     await c.callTool({ name: 'invoice_finalize', arguments: { ref: 'i1', external_number: 'PORTAL-1' } })
     await c.callTool({ name: 'invoice_list', arguments: { external_number: 'PORTAL-1' } })
-    expect(calls).toEqual([['create', args], ['finalize', 'i1', { external_number: 'PORTAL-1' }], ['list', { limit: 25, external_number: 'PORTAL-1' }]])
+    expect(calls).toEqual([['create', args], ['finalize', 'i1', { external_number: 'PORTAL-1' }], ['listPage', { limit: 100, external_number: 'PORTAL-1' }]])
     expect(await refused(c, 'invoice_create', { ...args, external_number: 'x'.repeat(65) })).toBeTruthy()
     const d = Object.fromEntries(invoiceTools().map((t) => [t.name, t.description]))
     expect(d['invoice_create']).toMatch(/takes none from the organization's series/)
@@ -138,15 +138,15 @@ describe('through a real MCP client', () => {
     expect(calls).toEqual([['recordPayment', 'i1', { amount_cents: 5, payment_id: 'pay_1' }]])
   })
 
-  it('list: a status and a page; defaults to 25', async () => {
+  it('list: a status and a page; defaults to 100', async () => {
     const c = await session()
-    expect(out(await c.callTool({ name: 'invoice_list', arguments: { status: 'finalized', limit: 5, offset: 10 } }))).toEqual({ invoices: [{ id: 'i1' }] })
-    expect(calls).toEqual([['list', { limit: 5, offset: 10, status: 'finalized' }]])
+    expect(out(await c.callTool({ name: 'invoice_list', arguments: { status: 'finalized', limit: 5, offset: 10 } }))).toEqual({ invoices: [{ id: 'i1' }], next: null })
+    expect(calls).toEqual([['listPage', { limit: 5, offset: 10, status: 'finalized' }]])
     calls.length = 0
     await c.callTool({ name: 'invoice_list', arguments: {} })
-    expect(calls).toEqual([['list', { limit: 25 }]])
+    expect(calls).toEqual([['listPage', { limit: 100 }]])
     calls.length = 0
-    for (const args of [{ limit: 0 }, { limit: 101 }, { status: 'open' }]) expect(await refused(c, 'invoice_list', args), JSON.stringify(args)).toBeTruthy()
+    for (const args of [{ limit: 0 }, { limit: 501 }, { status: 'open' }]) expect(await refused(c, 'invoice_list', args), JSON.stringify(args)).toBeTruthy()
     expect(calls).toEqual([])
   })
 
@@ -160,9 +160,9 @@ describe('through a real MCP client', () => {
 
   it('transactions: one invoice\'s, or the organization\'s', async () => {
     const c = await session()
-    expect(out(await c.callTool({ name: 'invoice_transactions', arguments: { ref: 'i1' } }))).toEqual({ transactions: [{ id: 't2' }] })
-    expect(out(await c.callTool({ name: 'invoice_transactions', arguments: { limit: 3 } }))).toEqual({ transactions: [{ id: 't1' }] })
-    expect(calls).toEqual([['invoiceTransactions', 'i1'], ['transactions', { limit: 3 }]])
+    expect(out(await c.callTool({ name: 'invoice_transactions', arguments: { ref: 'i1' } }))).toEqual({ transactions: [{ id: 't2' }], next: null })
+    expect(out(await c.callTool({ name: 'invoice_transactions', arguments: { limit: 3 } }))).toEqual({ transactions: [{ id: 't1' }], next: null })
+    expect(calls).toEqual([['invoiceTransactionsPage', 'i1', { limit: 100 }], ['transactionsPage', { limit: 3 }]])
   })
 
   it('create: lines in snake_case reach the client; what the API would refuse is refused here', async () => {
@@ -211,5 +211,66 @@ describe('through a real MCP client', () => {
   it('a permission reader hides what the person may not do', async () => {
     const c = await session({ permissions: async () => ['invoice.read', 'invoice.write'] })
     expect((await c.listTools()).tools.map((x) => x.name)).toEqual(['invoice_list', 'invoice_get', 'invoice_numbering', 'invoice_transactions', 'invoice_create', 'invoice_update'])
+  })
+})
+
+describe.each([
+  ['invoice_list', 'listPage', 'invoices', { status: 'finalized' }],
+  ['invoice_transactions', 'transactionsPage', 'transactions', {}],
+  ['invoice_transactions', 'invoiceTransactionsPage', 'transactions', { ref: 'i1' }],
+] as const)('%s is paged (%s)', (tool, method, key, filters) => {
+  const rows = Array.from({ length: 7 }, (_, i) => ({ id: `r${i}` }))
+  /** The service's paging over `rows`; the query is the last argument. */
+  const paged = { ...fake, [method]: async (...args: unknown[]) => {
+    const q = args[args.length - 1] as { limit: number; offset?: number }
+    calls.push([method, q])
+    const from = q.offset ?? 0
+    return { [key]: rows.slice(from, from + q.limit), next_offset: from + q.limit < rows.length ? from + q.limit : null }
+  } }
+  const open = () => session({ clients: () => ({ invoice: paged }) } as never)
+  const sent = () => calls.map((x) => x[1] as { limit: number; offset?: number })
+
+  it('asks for the first page of 100 by default', async () => {
+    const c = await open()
+    const page = out(await c.callTool({ name: tool, arguments: filters }))
+    expect(page[key].map((r: { id: string }) => r.id)).toEqual(rows.map((r) => r.id))
+    expect(page.next).toBeNull()
+    expect(sent()).toHaveLength(1)
+    expect(sent()[0]!.limit).toBe(100)
+    expect(sent()[0]!.offset ?? 0).toBe(0)
+  })
+  it('walks to the end with `next` as the cursor', async () => {
+    const c = await open()
+    const seen: string[] = []
+    let cursor: string | null = null
+    do {
+      const page: Record<string, unknown> = out(await c.callTool({ name: tool, arguments: { ...filters, limit: 3, ...(cursor ? { cursor } : {}) } }))
+      seen.push(...(page[key] as Array<{ id: string }>).map((r) => r.id))
+      cursor = page['next'] as string | null
+    } while (cursor)
+    expect(seen).toEqual(rows.map((r) => r.id))
+    expect(sent().map((q) => q.offset ?? 0)).toEqual([0, 3, 6])
+  })
+  it('takes 500, refuses 501 and a cursor it did not give', async () => {
+    const c = await open()
+    await c.callTool({ name: tool, arguments: { ...filters, limit: 500 } })
+    expect(sent()[0]!.limit).toBe(500)
+    calls.length = 0
+    expect(await refused(c, tool, { ...filters, limit: 501 })).toBeTruthy()
+    expect(out(await c.callTool({ name: tool, arguments: { ...filters, cursor: '100' } }))).toMatchObject({ error: 'invalid_cursor', status: 400 })
+    expect(calls).toEqual([])
+  })
+  it('still takes the deprecated `offset`, and refuses it together with `cursor`', async () => {
+    const c = await open()
+    const page = out(await c.callTool({ name: tool, arguments: { ...filters, offset: 2, limit: 3 } }))
+    expect(page[key].map((r: { id: string }) => r.id)).toEqual(['r2', 'r3', 'r4'])
+    calls.length = 0
+    const both = out(await c.callTool({ name: tool, arguments: { ...filters, offset: 0, cursor: page.next } }))
+    expect(both).toMatchObject({ error: 'bad_request', status: 400 })
+    expect(calls).toEqual([])
+  })
+  it('says how to page', () => {
+    const d = invoiceTools().find((t) => t.name === tool)!.description
+    for (const w of ['default 100', 'max 500', 'cursor: next']) expect(d, w).toContain(w)
   })
 })

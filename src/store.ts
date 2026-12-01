@@ -281,7 +281,7 @@ export function createStore(fb: FoldBase) {
     const where = filterOf(opts)
     const res = await q.query<InvoiceRow>('invoices', {
       ...(where ? { where: where as never } : {}),
-      sort: ['-created_at'],
+      sort: ['-created_at', '-id'],
       limit: opts.limit ?? 50,
       offset: opts.offset ?? 0,
     })
@@ -760,7 +760,7 @@ export function createStore(fb: FoldBase) {
     const where = opts.invoice_id ? { invoice_id: { eq: opts.invoice_id } } : undefined
     const res = await q.query<TransactionRow>('transactions', {
       ...(where ? { where } : {}),
-      sort: ['-created_at'],
+      sort: ['-created_at', '-id'],
       limit: opts.limit ?? 100,
       offset: opts.offset ?? 0,
     })

@@ -148,6 +148,10 @@ export class InvoiceClient {
   // ── invoices ──────────────────────────────────────────────────────────────
 
   async list(opts: ListInvoicesOptions = {}): Promise<Invoice[]> {
+    return (await this.listPage(opts)).invoices
+  }
+  /** One page and `next_offset` (null on the last page): pass it back as `offset` to read on. */
+  async listPage(opts: ListInvoicesOptions = {}): Promise<{ invoices: Invoice[]; next_offset?: number | null }> {
     const q = new URLSearchParams()
     if (opts.limit !== undefined) q.set('limit', String(opts.limit))
     if (opts.offset !== undefined) q.set('offset', String(opts.offset))
@@ -159,8 +163,8 @@ export class InvoiceClient {
     if (opts.customer_id) q.set('customer_id', opts.customer_id)
     if (opts.external_number) q.set('external_number', opts.external_number)
     const qs = q.toString()
-    const { invoices } = await this.api<{ invoices: Invoice[] }>('GET', `/invoices${qs ? `?${qs}` : ''}`)
-    return invoices.map(oldNamesOnInvoice)
+    const { invoices, next_offset } = await this.api<{ invoices: Invoice[]; next_offset?: number | null }>('GET', `/invoices${qs ? `?${qs}` : ''}`)
+    return { invoices: invoices.map(oldNamesOnInvoice), next_offset }
   }
   async get(ref: string): Promise<Invoice> {
     const { invoice } = await this.api<{ invoice: Invoice }>('GET', `/invoices/${ref}`)
@@ -225,18 +229,31 @@ export class InvoiceClient {
 
   /** All transactions for the org, newest first. */
   async transactions(opts: { limit?: number; offset?: number } = {}): Promise<Transaction[]> {
+    return (await this.transactionsPage(opts)).transactions
+  }
+
+  /** One page of the organization's transactions and `next_offset` (null on the last page). */
+  transactionsPage(opts: { limit?: number; offset?: number } = {}): Promise<{ transactions: Transaction[]; next_offset?: number | null }> {
+    return this.transactionList('/transactions', opts)
+  }
+
+  private async transactionList(path: string, opts: { limit?: number; offset?: number }): Promise<{ transactions: Transaction[]; next_offset?: number | null }> {
     const q = new URLSearchParams()
     if (opts.limit !== undefined) q.set('limit', String(opts.limit))
     if (opts.offset !== undefined) q.set('offset', String(opts.offset))
     const qs = q.toString()
-    const { transactions } = await this.api<{ transactions: Transaction[] }>('GET', `/transactions${qs ? `?${qs}` : ''}`)
-    return transactions.map(oldNamesOnTransaction)
+    const { transactions, next_offset } = await this.api<{ transactions: Transaction[]; next_offset?: number | null }>('GET', `${path}${qs ? `?${qs}` : ''}`)
+    return { transactions: transactions.map(oldNamesOnTransaction), next_offset }
   }
 
-  /** Transactions recorded against one invoice. */
+  /** Transactions recorded against one invoice: its first 100. `invoiceTransactionsPage` reads on. */
   async invoiceTransactions(ref: string): Promise<Transaction[]> {
-    const { transactions } = await this.api<{ transactions: Transaction[] }>('GET', `/invoices/${ref}/payments`)
-    return transactions.map(oldNamesOnTransaction)
+    return (await this.invoiceTransactionsPage(ref)).transactions
+  }
+
+  /** One page of an invoice's transactions and `next_offset` (null on the last page). */
+  invoiceTransactionsPage(ref: string, opts: { limit?: number; offset?: number } = {}): Promise<{ transactions: Transaction[]; next_offset?: number | null }> {
+    return this.transactionList(`/invoices/${ref}/payments`, opts)
   }
 }
 

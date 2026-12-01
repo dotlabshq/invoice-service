@@ -155,6 +155,8 @@ optional peer.
 | `invoice_record_payment` | write | `invoice.record_payment` |
 | `invoice_void` (irreversible) | write | `invoice.void` |
 
+The list tools are paged: `limit` (default 100, max 500) and `cursor` in, `next` out (null when there is nothing more). `offset` is still accepted for one release (not together with `cursor`).
+
 `invoice_create` and `invoice_finalize` take `external_number`; `invoice_list` takes the same filters as the client (`external_number` too); `invoice_record_payment` takes `payment_id`. There is no tool for the mirror upsert or the fiscal state: those are for services and for the tax-system extension. `invoice_set_external_number` takes the fiscal permission, as that is fiscal identity.
 
 A tool is a thin wrapper over the same client, so it can never do what the API would refuse, and `permission` is the name

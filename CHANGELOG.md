@@ -2,6 +2,17 @@
 
 invoice-service and `@baseworks/invoice` are versioned together.
 
+## 1.2.3
+
+**Deploy the service before a server picks up this client:** against an older service `invoice_list` and `invoice_transactions` say `next: null` although there is more.
+
+- `GET /invoices`, `/transactions` and `/invoices/:ref/payments` answer `next_offset`; the last takes `limit` / `offset`.
+  Default page sizes are unchanged (50, 100, 100). Rows created in the same millisecond now order by `id`.
+- Client: `listPage()`, `transactionsPage()`, `invoiceTransactionsPage()`.
+- **MCP:** `invoice_list` and `invoice_transactions` are paged: `limit` default 100, max 500 (was 25, max 100), `cursor`
+  in, `next` out. With a `ref`, `invoice_transactions` pages too. `offset` is deprecated, still accepted for this
+  release, and refused together with `cursor`.
+
 ## 1.2.2
 
 - `@baseworks/invoice` takes `@baseworks/mcp` 0.3.0: every `invoice_*` MCP tool refuses an unknown argument, top-level and nested,
