@@ -16,7 +16,8 @@ export const typeDefs = /* GraphQL */ `
     totalCents: Int!
     amountPaidCents: Int!
     balanceCents: Int!
-    dueAt: Float
+    documentDate: String
+    dueDate: String
     createdAt: Float!
     lines: [InvoiceLine!]!
     customer: Customer
@@ -69,7 +70,8 @@ export const resolvers = {
     totalCents: (p: Invoice) => p.total_cents,
     amountPaidCents: (p: Invoice) => p.amount_paid_cents,
     balanceCents: (p: Invoice) => p.balance_cents,
-    dueAt: (p: Invoice) => p.due_at,
+    documentDate: (p: Invoice) => p.document_date,
+    dueDate: (p: Invoice) => p.due_date,
     createdAt: (p: Invoice) => p.created_at,
     customer: (parent: Invoice, _: unknown, ctx: InvoiceGraphContext) => ctx.customerLoader.load(parent.customer_id),
     transactions: (parent: Invoice, _: unknown, ctx: InvoiceGraphContext) => ctx.invoice.invoiceTransactions(parent.id).catch(() => []),

@@ -2,6 +2,24 @@
 
 invoice-service and `@baseworks/invoice` are versioned together.
 
+## 2.0.0
+
+Workspace ADR 0010: one business date per document, and two invoice numbers with two names. **Read "Upgrading to 2.0" in
+the [README](./README.md#upgrading-to-20)** for every renamed field and changed rule. Publish `@baseworks/core` 0.6.0
+first and deploy the service before its callers; treat it as one-way.
+
+- **Breaking:** `issued_at` → `document_date`, `due_at` → `due_date` (calendar days); answers carry only the new names.
+  `payments[].paid_at` → `document_date` + `created_at`. The client's `issuedAt` / `dueAt` aliases and the GraphQL `dueAt`
+  are gone. The numbering `time_zone` is gone. `api_version` 2.0.
+- Payments take `document_date`, voids `void_date`; invoices answer `paid_date`, `void_date`, `void_reason`,
+  `display_number`. Mirrors use the same names. The old ms inputs and `time_zone` are accepted for this release.
+- **Breaking:** every local invoice takes an internal number at finalize, also with an external number;
+  `409 date_before_series`; no future `document_date`; the external number can be changed and cleared (also on void
+  invoices; `DELETE /invoices/:ref/external-number`) and is unique among all invoices that hold one.
+- `from` / `to` on the invoice and transaction lists; both ordered by (`document_date`, `created_at`, `id`).
+- Client `clearExternalNumber`, `void(ref, reason, { void_date })`; CLI `clear-external-number`, `--date`, `--from`,
+  `--to`; MCP tool `invoice_clear_external_number` (12 tools). Depends on `@baseworks/core` ^0.6.0.
+
 ## 1.2.3
 
 **Deploy the service before a server picks up this client:** against an older service `invoice_list` and `invoice_transactions` say `next: null` although there is more.

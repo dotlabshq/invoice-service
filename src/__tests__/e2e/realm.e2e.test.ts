@@ -231,7 +231,7 @@ describe('2. a person\'s session: customer, draft, finalize, pay; another organi
     expect(bearerOf(toCustomers[0]!)).toBe(P.bob.session)
 
     const id = made.body['invoice'].id
-    expect((await inv('POST', `/invoices/${id}/finalize`, { token: P.bob.session, org: 'acme', body: { due_at: 5 } })).body['invoice']).toMatchObject({ number: 1, status: 'finalized', due_at: 5 })
+    expect((await inv('POST', `/invoices/${id}/finalize`, { token: P.bob.session, org: 'acme', body: { due_date: '2027-05-05' } })).body['invoice']).toMatchObject({ number: 1, status: 'finalized', due_date: '2027-05-05' })
     const paid = await inv('POST', `/invoices/${id}/payments`, { token: P.bob.session, org: 'acme', body: { amount_cents: 9800, method: 'bank', reference: 'R1' } })
     expect(paid.body['invoice']).toMatchObject({ status: 'paid', balance_cents: 0 })
     expect((await inv('GET', '/transactions', { token: P.carol.session, org: 'acme' })).body['transactions']).toHaveLength(1)
@@ -402,7 +402,7 @@ describe('6. a machine: an organization key, and what the owner leaving does', (
 })
 
 describe('7. 1.1.0: a mirror, a payment_id, the list\'s filters and the fiscal state, through the real exchange', () => {
-  const DOC = { source: 'stripe', external_ref: { system: 'stripe', id: 'in_e2e', livemode: false }, customer_id: '', currency: 'EUR', lines: [{ description: 'Starter', quantity: 1, unit_price_cents: 900, amount_cents: 900 }], subtotal_cents: 900, tax_cents: 0, total_cents: 900, status: 'finalized', issued_at: 1, provider_updated_at: 10 }
+  const DOC = { source: 'stripe', external_ref: { system: 'stripe', id: 'in_e2e', livemode: false }, customer_id: '', currency: 'EUR', lines: [{ description: 'Starter', quantity: 1, unit_price_cents: 900, amount_cents: 900 }], subtotal_cents: 900, tax_cents: 0, total_cents: 900, status: 'finalized', document_date: '2026-01-05', provider_updated_at: 10 }
 
   it('a write API token mirrors a document; a read-only one is refused, and a member cannot set the fiscal state', async () => {
     const rw = (await iam('POST', '/tokens', { token: P.dan.session, body: { name: 'dan-rw', type: 'user', scopes: ['read', 'write'] } })).body['secret'] as string
@@ -461,19 +461,19 @@ describe('8. 1.2.0: the numbering series and the external number, through the re
 
     const issue = async (body: unknown = {}) => {
       const d = await inv('POST', '/invoices', { token: memberTok, org: 'acme', body: { customer_id: acme, currency: 'EUR', lines: LINES } })
-      return (await inv('POST', `/invoices/${d.body['invoice'].id}/finalize`, { token: memberTok, org: 'acme', body: { issued_at: Date.UTC(2026, 5, 1), ...(body as object) } })).body['invoice']
+      return (await inv('POST', `/invoices/${d.body['invoice'].id}/finalize`, { token: memberTok, org: 'acme', body: { document_date: '2026-06-01', ...(body as object) } })).body['invoice']
     }
     expect((await issue()).number_text).toBe('BSF2026000000148')
     expect((await issue()).number_text).toBe('BSF2026000000149')
     const ext = await issue({ external_number: 'PORTAL-9' })
-    expect(ext).toMatchObject({ number: null, number_text: 'PORTAL-9', external_number: 'PORTAL-9' })
+    expect(ext).toMatchObject({ number: 150, number_text: 'BSF2026000000150', external_number: 'PORTAL-9', display_number: 'PORTAL-9' })
     const dup = await inv('POST', '/invoices', { token: memberTok, org: 'acme', body: { customer_id: acme, currency: 'EUR', lines: LINES, external_number: 'PORTAL-9' } })
     expect(dup.status).toBe(409)
     expect(dup.body['error']).toBe('external_number_taken')
     expect((await inv('GET', '/invoices?external_number=PORTAL-9', { token: memberTok, org: 'acme' })).body['invoices']).toHaveLength(1)
-    expect((await issue()).number_text).toBe('BSF2026000000150') // the external number did not advance the series
+    expect((await issue()).number_text).toBe('BSF2026000000151') // an external number takes an internal one too
 
-    // 1.2.1: the portal number of an already issued invoice, once, with the fiscal permission
+    // the portal number of an already issued invoice, with the fiscal permission: set, then taken off
     const issued = await issue()
     const path = `/invoices/${issued.id}/external-number`
     const noPerm = await inv('PUT', path, { token: memberTok, org: 'acme', body: { external_number: 'GIB-1' } })
@@ -484,5 +484,7 @@ describe('8. 1.2.0: the numbering series and the external number, through the re
     expect(ok.body['invoice']).toMatchObject({ external_number: 'GIB-1', number_text: issued.number_text })
     const setEv = (await eventsIn(A.id)).find((e) => e.type === 'InvoiceExternalNumberSet')!
     expect(setEv.actor).toBe(`user:${P.dan.id}`)
+    expect((await inv('DELETE', path, { token: memberTok, org: 'acme' })).status).toBe(403)
+    expect((await inv('DELETE', path, { token: adminTok, org: 'acme' })).body['invoice']).toMatchObject({ external_number: null, display_number: issued.number_text })
   })
 })

@@ -23,7 +23,7 @@ beforeEach(async () => { orgId = newOrgId(); app = await makeTestApp(fb, orgId);
 afterEach(() => { restore(); vi.useRealTimers() })
 
 const LINES = [{ description: 'Postgres', quantity: 2, unit_price_cents: 4900 }]
-const Y26 = Date.UTC(2026, 5, 1), Y27 = Date.UTC(2027, 2, 1)
+const Y25 = '2025-03-01', Y26 = '2026-06-01'
 const draft = async (o: J = {}) => (await json(await app.post('/api/invoices', { customer_id: 'cus_1', currency: 'EUR', lines: LINES, ...o }))).invoice as J
 const finalize = async (id: string, body: J = {}) => app.post(`/api/invoices/${id}/finalize`, body)
 const issue = async (body: J = {}, create: J = {}) => (await json(await finalize((await draft(create)).id, body))).invoice as J
@@ -72,9 +72,9 @@ describe('the series', () => {
     const set = await json(await setSeries({ prefix: 'BSF', digits: 9, yearly: true, next: 148 }))
     expect(set.numbering).toMatchObject({ prefix: 'BSF', digits: 9, yearly: true, next: 148 })
     expect(set.numbering.next_text).toMatch(/^BSF\d{4}000000148$/)
-    const a = await issue({ issued_at: Y26 })
+    const a = await issue({ document_date: Y26 })
     expect([a.number, a.number_text]).toEqual([148, 'BSF2026000000148'])
-    const b = await issue({ issued_at: Y26 })
+    const b = await issue({ document_date: Y26 })
     expect(b.number_text).toBe('BSF2026000000149')
     expect(a.number_text).toHaveLength(16)
     expect((await json(await app.get(`/api/invoices/${a.id}`))).invoice.number_text).toBe('BSF2026000000148')
@@ -82,41 +82,41 @@ describe('the series', () => {
 
   it('yearly restarts the counter each calendar year; a back-dated invoice takes its own year\'s counter', async () => {
     await setSeries({ prefix: 'BSF', digits: 9, yearly: true, next: 148 })
-    const t = Date.UTC(2026, 0, 1)
-    expect((await issue({ issued_at: t })).number_text).toBe('BSF2026000000148')
-    expect((await issue({ issued_at: Y27 })).number_text).toBe('BSF2027000000001')
-    expect((await issue({ issued_at: Y27 })).number_text).toBe('BSF2027000000002')
-    expect((await issue({ issued_at: t })).number_text).toBe('BSF2026000000149')
+    const t = '2026-01-01'
+    expect((await issue({ document_date: t })).number_text).toBe('BSF2026000000148')
+    expect((await issue({ document_date: Y25 })).number_text).toBe('BSF2025000000001')
+    expect((await issue({ document_date: Y25 })).number_text).toBe('BSF2025000000002')
+    expect((await issue({ document_date: t })).number_text).toBe('BSF2026000000149')
   })
 
   it('not yearly: the counter carries on across years while the year in the number is the issue year', async () => {
     await setSeries({ prefix: 'INV', digits: 4, yearly: false })
-    expect((await issue({ issued_at: Y26 })).number_text).toBe('INV20260001')
-    expect((await issue({ issued_at: Y27 })).number_text).toBe('INV20270002')
+    expect((await issue({ document_date: Y25 })).number_text).toBe('INV20250001')
+    expect((await issue({ document_date: Y26 })).number_text).toBe('INV20260002')
   })
 
   it('changing the series never renumbers a finalized invoice; the counter only goes forward', async () => {
     await setSeries({ prefix: 'BSF', digits: 9, yearly: false, next: 10 })
-    const a = await issue({ issued_at: Y26 })
+    const a = await issue({ document_date: Y26 })
     await setSeries({ prefix: 'XYZ', digits: 6, yearly: false })
     expect((await json(await app.get(`/api/invoices/${a.id}`))).invoice).toMatchObject({ number: 10, number_text: 'BSF2026000000010' })
     // another prefix is another series: it starts at 1 (or at `next`)
-    expect((await issue({ issued_at: Y26 })).number_text).toBe('XYZ2026000001')
+    expect((await issue({ document_date: Y26 })).number_text).toBe('XYZ2026000001')
     // the same series cannot be moved back onto numbers it has issued
     const behind = await setSeries({ prefix: 'XYZ', digits: 6, yearly: false, next: 1 })
     expect(behind.status).toBe(409)
     expect((await json(behind)).error).toBe('next_behind')
     // omitting next keeps going; a bigger next skips ahead
     expect((await setSeries({ prefix: 'XYZ', digits: 7, yearly: false })).status).toBe(200)
-    expect((await issue({ issued_at: Y26 })).number_text).toBe('XYZ20260000002')
+    expect((await issue({ document_date: Y26 })).number_text).toBe('XYZ20260000002')
     await setSeries({ prefix: 'XYZ', digits: 7, yearly: false, next: 100 })
-    expect((await issue({ issued_at: Y26 })).number_text).toBe('XYZ20260000100')
+    expect((await issue({ document_date: Y26 })).number_text).toBe('XYZ20260000100')
   })
 
   it('without a series again after DELETE: plain counters, and nothing finalized changes', async () => {
     await issue()
     await setSeries({ prefix: 'BSF', digits: 9, yearly: true, next: 500 })
-    const s = await issue({ issued_at: Y26 })
+    const s = await issue({ document_date: Y26 })
     expect((await app.del('/api/settings/numbering')).status).toBe(200)
     expect(await getSeries()).toBeNull()
     const plain = await issue()
@@ -126,9 +126,9 @@ describe('the series', () => {
 
   it('a series that has used all its numbers refuses the next finalize, and burns nothing', async () => {
     await setSeries({ prefix: 'ABC', digits: 1, yearly: false, next: 9 })
-    expect((await issue({ issued_at: Y26 })).number_text).toBe('ABC20269')
+    expect((await issue({ document_date: Y26 })).number_text).toBe('ABC20269')
     const d = await draft()
-    const res = await finalize(d.id, { issued_at: Y26 })
+    const res = await finalize(d.id, { document_date: Y26 })
     expect(res.status).toBe(409)
     expect((await json(res)).error).toBe('series_exhausted')
     expect((await json(await app.get(`/api/invoices/${d.id}`))).invoice.status).toBe('draft')
@@ -143,79 +143,99 @@ describe('the series', () => {
   })
 })
 
-describe('the year follows the issue date in the organization\'s time zone', () => {
-  // Istanbul is UTC+3 all year: its new year begins at 21:00 UTC on 31 December.
-  const IST_LAST = Date.UTC(2026, 11, 31, 20, 59, 59, 999) // 31 Dec 2026 23:59:59.999 in Istanbul
-  const IST_FIRST = Date.UTC(2026, 11, 31, 21, 0, 0, 0) // 1 Jan 2027 00:00:00 in Istanbul
-  // New York is UTC-5 in winter: its new year begins at 05:00 UTC on 1 January.
-  const NY_LAST = Date.UTC(2027, 0, 1, 4, 59, 59, 999)
-  const NY_FIRST = Date.UTC(2027, 0, 1, 5, 0, 0, 0)
-  const set = (o: J = {}) => setSeries({ prefix: 'BSF', digits: 9, yearly: true, next: 148, ...o })
-
-  it('Europe/Istanbul: 23:30 on 31 December is the old year, 00:00 on 1 January the new one, and the counter restarts there', async () => {
-    const res = await json(await set({ time_zone: 'Europe/Istanbul' }))
-    expect(res.numbering.time_zone).toBe('Europe/Istanbul')
-    expect((await issue({ issued_at: Date.UTC(2026, 11, 31, 20, 30) })).number_text).toBe('BSF2026000000148') // 23:30 in Istanbul
-    expect((await issue({ issued_at: IST_LAST })).number_text).toBe('BSF2026000000149')
-    expect((await issue({ issued_at: IST_FIRST })).number_text).toBe('BSF2027000000001')
-    expect((await issue({ issued_at: Date.UTC(2026, 11, 31, 23, 30) })).number_text).toBe('BSF2027000000002') // 02:30 on 1 Jan in Istanbul, still 2026 in UTC
-    expect((await issue({ issued_at: Date.UTC(2027, 0, 1, 1) })).number_text).toBe('BSF2027000000003')
-    expect((await issue({ issued_at: IST_LAST })).number_text).toBe('BSF2026000000150') // a back-dated one takes the old year's counter
-  })
-
-  it('a zone west of UTC: the first hours of 1 January UTC are still the old year there', async () => {
-    await set({ time_zone: 'America/New_York' })
-    expect((await issue({ issued_at: Date.UTC(2027, 0, 1, 0, 30) })).number_text).toBe('BSF2026000000148')
-    expect((await issue({ issued_at: NY_LAST })).number_text).toBe('BSF2026000000149')
-    expect((await issue({ issued_at: NY_FIRST })).number_text).toBe('BSF2027000000001')
-  })
-
-  it('UTC when no zone is set', async () => {
-    const res = await json(await set())
-    expect(res.numbering.time_zone).toBe('UTC')
-    expect((await issue({ issued_at: Date.UTC(2026, 11, 31, 23, 59, 59, 999) })).number_text).toBe('BSF2026000000148')
-    expect((await issue({ issued_at: Date.UTC(2027, 0, 1) })).number_text).toBe('BSF2027000000001')
-  })
-
-  it('without an issue date, and in what the settings preview, the same year as the clock in that zone', async () => {
+describe('the year is the document date\'s', () => {
+  it('31 December and 1 January are two series, with no time zone anywhere', async () => {
+    await setSeries({ prefix: 'BSF', digits: 9, yearly: true, next: 148 })
     vi.useFakeTimers({ toFake: ['Date'] })
-    vi.setSystemTime(IST_LAST)
-    await set({ time_zone: 'Europe/Istanbul' })
+    vi.setSystemTime(Date.UTC(2027, 0, 2))
+    // `next` was set for the year the settings were written in (the real one)
+    const year = new Date(vi.getRealSystemTime()).getUTCFullYear()
+    expect((await issue({ document_date: `${year}-12-31` })).number_text).toBe(`BSF${year}000000148`)
+    expect((await issue({ document_date: '2027-01-01' })).number_text).toBe('BSF2027000000001')
+    expect((await issue({ document_date: `${year}-12-31` })).number_text).toBe(`BSF${year}000000149`) // its own year's series
+  })
+
+  it('without a date it is today in UTC, and the settings preview that year', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(Date.UTC(2026, 11, 31, 23, 59, 59, 999))
+    await setSeries({ prefix: 'BSF', digits: 9, yearly: true, next: 148 })
     expect((await getSeries())!['next_text']).toBe('BSF2026000000148')
-    vi.setSystemTime(IST_FIRST) // still 31 December in UTC
+    expect(await issue()).toMatchObject({ document_date: '2026-12-31', number_text: 'BSF2026000000148' })
+    vi.setSystemTime(Date.UTC(2027, 0, 1))
     expect((await getSeries())!['next_text']).toBe('BSF2027000000001')
-    expect((await issue()).number_text).toBe('BSF2027000000001')
-    expect((await getSeries())!['next']).toBe(2)
+    expect(await issue()).toMatchObject({ document_date: '2027-01-01', number_text: 'BSF2027000000001' })
   })
 
-  it('not yearly: the counter carries on, the year printed is still the zone\'s', async () => {
-    await setSeries({ prefix: 'INV', digits: 4, yearly: false, time_zone: 'Europe/Istanbul' })
-    expect((await issue({ issued_at: IST_LAST })).number_text).toBe('INV20260001')
-    expect((await issue({ issued_at: IST_FIRST })).number_text).toBe('INV20270002')
-  })
-
-  it('refuses what is not a zone name; keeps the zone when a change does not name one', async () => {
-    for (const bad of ['Istanbul', 'Europe/Nowhere', '+03:00', 'GMT+3 ', 'x'.repeat(65), '']) {
-      const res = await set({ time_zone: bad })
-      expect(res.status, JSON.stringify(bad)).toBe(400)
+  it('time_zone is gone: accepted and ignored on input, never answered', async () => {
+    for (const time_zone of ['Europe/Istanbul', 'Nowhere', '']) {
+      const res = await setSeries({ prefix: 'BSF', digits: 9, yearly: true, time_zone })
+      expect(res.status, time_zone).toBe(200)
+      expect((await json(res)).numbering).not.toHaveProperty('time_zone')
     }
-    expect(await getSeries()).toBeNull()
-    expect((await json(await set({ time_zone: 'europe/istanbul' }))).numbering.time_zone).toBe('Europe/Istanbul')
-    expect((await json(await setSeries({ prefix: 'BSF', digits: 10, yearly: true }))).numbering.time_zone).toBe('Europe/Istanbul')
-    expect((await json(await setSeries({ prefix: 'BSF', digits: 10, yearly: true, time_zone: 'UTC' }))).numbering.time_zone).toBe('UTC')
+    expect(await getSeries()).not.toHaveProperty('time_zone')
+    const ev = (await raw().readStream('numbering-settings')) as unknown as Array<{ payload: J }>
+    expect(ev.at(-1)!.payload).not.toHaveProperty('time_zone')
   })
 
-  it('changing the zone never renumbers, and keeps a starting point not yet reached', async () => {
-    vi.useFakeTimers({ toFake: ['Date'] })
-    vi.setSystemTime(Date.UTC(2026, 5, 1))
-    await set() // next 148, nothing issued yet
-    const changed = await json(await setSeries({ prefix: 'BSF', digits: 9, yearly: true, time_zone: 'Europe/Istanbul' }))
-    expect(changed.numbering.next).toBe(148)
-    const a = await issue()
-    expect(a.number_text).toBe('BSF2026000000148')
-    await setSeries({ prefix: 'BSF', digits: 9, yearly: true, time_zone: 'America/New_York' })
-    expect((await json(await app.get(`/api/invoices/${a.id}`))).invoice.number_text).toBe('BSF2026000000148')
-    expect((await issue()).number_text).toBe('BSF2026000000149')
+  it('a series configured before 2.0 with a zone goes on, by the document date', async () => {
+    await raw().append('numbering-settings', 0, [{ type: 'NumberingConfigured', streamId: 'numbering-settings', actor: 'test', payload: { prefix: 'OLD', digits: 4, yearly: true, next: 5, next_key: 'OLD:2026', time_zone: 'Europe/Istanbul', at: 1 } }], { streamType: 'numbering' })
+    expect((await issue({ document_date: '2026-01-01' })).number_text).toBe('OLD20260005')
+  })
+})
+
+describe('numbers and document dates rise together', () => {
+  it('a finalize dated before the latest numbered invoice of the series is 409, naming it, and burns nothing', async () => {
+    const first = await issue({ document_date: '2026-06-02' })
+    const d = await draft()
+    const res = await finalize(d.id, { document_date: '2026-06-01' })
+    expect(res.status).toBe(409)
+    expect(await json(res)).toMatchObject({ error: 'date_before_series', latest_invoice_id: first.id, latest_number_text: '1', latest_document_date: '2026-06-02', message: expect.stringContaining('2026-06-02') })
+    expect((await json(await app.get(`/api/invoices/${d.id}`))).invoice).toMatchObject({ status: 'draft', document_date: null, number: null })
+    expect((await json(await finalize(d.id, { document_date: '2026-06-02' }))).invoice.number).toBe(2) // the same day is fine
+  })
+
+  it('a void invoice keeps its number and still counts', async () => {
+    const a = await issue({ document_date: '2026-06-02' })
+    await app.post(`/api/invoices/${a.id}/void`, {})
+    expect((await finalize((await draft()).id, { document_date: '2026-06-01' })).status).toBe(409)
+  })
+
+  it('a refused date leaves an external number free', async () => {
+    await issue({ document_date: '2026-06-02' })
+    expect((await finalize((await draft()).id, { document_date: '2026-06-01', external_number: 'P-9' })).status).toBe(409)
+    expect((await finalize((await draft()).id, { document_date: '2026-06-02', external_number: 'P-9' })).status).toBe(200)
+  }, 8_000)
+
+  it('each series by itself: another year\'s and another prefix\'s take their own', async () => {
+    await setSeries({ prefix: 'BSF', digits: 9, yearly: true })
+    await issue({ document_date: '2026-06-02' })
+    expect((await issue({ document_date: '2025-03-01' })).number_text).toBe('BSF2025000000001')
+    expect((await finalize((await draft()).id, { document_date: '2025-02-28' })).status).toBe(409)
+    await setSeries({ prefix: 'XYZ', digits: 9, yearly: true })
+    expect((await issue({ document_date: '2026-01-01' })).number_text).toBe('XYZ2026000000001')
+  })
+
+  it('two finalizes racing with different days never number them out of order', async () => {
+    for (let round = 0; round < 6; round++) {
+      await setSeries({ prefix: `R0${round}`, digits: 4, yearly: false })
+      const a = await draft(), b = await draft()
+      await Promise.all([finalize(a.id, { document_date: '2026-06-02' }), finalize(b.id, { document_date: '2026-06-01' })])
+      const all = ((await json(await app.get('/api/invoices?limit=500'))).invoices as J[]).filter((i) => (i.number_text as string | null)?.startsWith(`R0${round}`))
+      all.sort((x, y) => x.number - y.number)
+      expect(all.map((i) => i.document_date)).toEqual([...all.map((i) => i.document_date)].sort())
+      expect(all.map((i) => i.number)).toEqual(all.map((_, i) => i + 1))
+    }
+  }, 60_000)
+
+  it('the latest date of invoices numbered before 2.0 counts too', async () => {
+    const OLD = JSON.stringify([{ description: 'P', quantity: 1, unit_price_cents: 500, amount_cents: 500 }])
+    await raw().append('old-d', 0, [
+      { type: 'InvoiceDrafted', streamId: 'old-d', actor: 'test', payload: { customer_id: 'cus_1', customer_name: 'Acme GmbH', currency: 'EUR', lines: OLD, subtotal_cents: 500, total_cents: 500, short_id: 'oldd01', at: 1 } },
+      { type: 'InvoiceFinalized', streamId: 'old-d', actor: 'test', payload: { number: 7, lines: OLD, subtotal_cents: 500, total_cents: 500, issued_at: Date.UTC(2026, 5, 2, 21), due_at: 0, at: 2 } },
+    ], { streamType: 'invoice' })
+    const res = await finalize((await draft()).id, { document_date: '2026-06-01' })
+    expect(await json(res)).toMatchObject({ error: 'date_before_series', latest_invoice_id: 'old-d', latest_document_date: '2026-06-02' })
+    expect((await issue({ document_date: '2026-06-02' })).number).toBe(8)
   })
 })
 
@@ -232,12 +252,12 @@ describe('numbers are gap-free and race-free', () => {
   it('the same under a series, with a year boundary in the middle', async () => {
     await setSeries({ prefix: 'BSF', digits: 9, yearly: true, next: 148 })
     const drafts = await Promise.all(Array.from({ length: 16 }, () => draft()))
-    const res = await Promise.all(drafts.map((d, i) => finalize(d.id, { issued_at: i % 2 ? Y27 : Y26 })))
+    const res = await Promise.all(drafts.map((d, i) => finalize(d.id, { document_date: i % 2 ? Y25 : Y26 })))
     expect(res.map((r) => r.status)).toEqual(Array(16).fill(200))
     const all = (await json(await app.get('/api/invoices?limit=500'))).invoices as J[]
     expect(all.map((i) => i.number_text).sort()).toEqual([
       ...Array.from({ length: 8 }, (_, i) => `BSF2026${String(148 + i).padStart(9, '0')}`),
-      ...Array.from({ length: 8 }, (_, i) => `BSF2027${String(1 + i).padStart(9, '0')}`),
+      ...Array.from({ length: 8 }, (_, i) => `BSF2025${String(1 + i).padStart(9, '0')}`),
     ].sort())
   }, 60_000)
 
@@ -312,22 +332,20 @@ describe('the external number', () => {
     expect((await list('external_number=BSF2026000000148&status=paid'))).toEqual([])
   })
 
-  it('is the invoice\'s number once finalized, and the series does not advance', async () => {
+  it('is kept beside the internal number, which every invoice takes; display_number shows it', async () => {
     await setSeries({ prefix: 'BSF', digits: 9, yearly: true, next: 149 })
-    const ext = await issue({ issued_at: Y26 }, { external_number: 'BSF2026000000148' })
-    expect(ext).toMatchObject({ status: 'finalized', number: null, number_text: 'BSF2026000000148', external_number: 'BSF2026000000148' })
-    expect((await getSeries())!['next']).toBe(149) // untouched
-    expect((await issue({ issued_at: Y26 })).number_text).toBe('BSF2026000000149')
+    const ext = await issue({ document_date: Y26 }, { external_number: 'GIB2026000000148' })
+    expect(ext).toMatchObject({ status: 'finalized', number: 149, number_text: 'BSF2026000000149', external_number: 'GIB2026000000148', display_number: 'GIB2026000000148' })
     // given at finalize
-    const d = await draft()
-    const fin = await json(await finalize(d.id, { issued_at: Y26, external_number: 'PORTAL-77' }))
-    expect(fin.invoice).toMatchObject({ number: null, number_text: 'PORTAL-77', external_number: 'PORTAL-77' })
-    expect((await issue({ issued_at: Y26 })).number_text).toBe('BSF2026000000150')
+    const fin = await json(await finalize((await draft()).id, { document_date: Y26, external_number: 'PORTAL-77' }))
+    expect(fin.invoice).toMatchObject({ number: 150, number_text: 'BSF2026000000150', external_number: 'PORTAL-77', display_number: 'PORTAL-77' })
+    expect(await issue({ document_date: Y26 })).toMatchObject({ number_text: 'BSF2026000000151', display_number: 'BSF2026000000151' })
   })
 
-  it('is unique among non-void invoices: drafts and finalized refuse a second, a void one lets go', async () => {
+  it('is unique among the invoices that hold one, a void one included, until it is cleared there', async () => {
     const a = await draft({ external_number: 'X-1' })
-    const dup = await app.post('/api/invoices', { customer_id: 'cus_1', currency: 'EUR', lines: LINES, external_number: 'X-1' })
+    const create = () => app.post('/api/invoices', { customer_id: 'cus_1', currency: 'EUR', lines: LINES, external_number: 'X-1' })
+    const dup = await create()
     expect(dup.status).toBe(409)
     expect((await json(dup)).error).toBe('external_number_taken')
     const b = await draft()
@@ -336,8 +354,9 @@ describe('the external number', () => {
     expect((await json(await app.get(`/api/invoices/${b.id}`))).invoice.status).toBe('draft')
     await finalize(a.id)
     await app.post(`/api/invoices/${a.id}/void`, {})
-    const again = await app.post('/api/invoices', { customer_id: 'cus_1', currency: 'EUR', lines: LINES, external_number: 'X-1' })
-    expect(again.status).toBe(201)
+    expect((await create()).status).toBe(409)
+    expect((await app.del(`/api/invoices/${a.id}/external-number`)).status).toBe(200)
+    expect((await create()).status).toBe(201)
   })
 
   it('ten creates with the same number at once: one wins', async () => {
@@ -359,7 +378,7 @@ describe('the external number', () => {
     expect((await finalize(d.id, { external_number: 'A-2' })).status).toBe(200) // the same one is fine
     const e = await draft({ external_number: 'B-1' })
     expect((await json(await app.patch(`/api/invoices/${e.id}`, { external_number: null }))).invoice.external_number).toBeNull()
-    expect((await json(await finalize(e.id))).invoice.number).toBe(1) // no external number: the series
+    expect((await json(await finalize(e.id))).invoice).toMatchObject({ number: 2, external_number: null, display_number: '2' })
   })
 
   it('is at most 64 characters, with no stray spaces; metadata and lines are untouched by a patch of it', async () => {
@@ -386,7 +405,7 @@ describe('the external number', () => {
       { type: 'InvoiceDrafted', streamId: 'old-n', actor: 'test', payload: { customerId: 'cus_1', customerName: 'Acme GmbH', currency: 'EUR', lines: OLD, subtotalCents: 500, totalCents: 500, shortId: 'oldn01', at: 1 } },
       { type: 'InvoiceFinalized', streamId: 'old-n', actor: 'test', payload: { number: 7, lines: OLD, subtotalCents: 500, totalCents: 500, issuedAt: 2, dueAt: 0, at: 2 } },
     ], { streamType: 'invoice' })
-    expect((await json(await app.get('/api/invoices/old-n'))).invoice).toMatchObject({ number: 7, number_text: '7', external_number: null })
+    expect((await json(await app.get('/api/invoices/old-n'))).invoice).toMatchObject({ number: 7, number_text: '7', display_number: '7', external_number: null, document_date: '1970-01-01', due_date: null })
     expect((await issue()).number).toBe(8) // the plain counter continues from the old numbers
   })
 })

@@ -23,12 +23,12 @@ const DRAFT = {
   total_cents: 150000,
   amount_paid_cents: 0,
   balance_cents: 150000,
-  issued_at: null,
-  due_at: null,
+  document_date: null,
+  due_date: null,
   created_at: 1784200000000,
   updatedAt: 1784200000000,
 }
-const FINAL = { ...DRAFT, number: 1, number_text: '1', status: 'finalized', issued_at: 1784200000000 }
+const FINAL = { ...DRAFT, number: 1, number_text: '1', display_number: '1', status: 'finalized', document_date: '2026-07-16' }
 const PAID = { ...FINAL, status: 'paid', amount_paid_cents: 150000, balance_cents: 0 }
 
 describe('dtab invoices (list filters)', () => {
@@ -141,12 +141,12 @@ describe('dtab invoices (numbers)', () => {
     const cap = mocks.mockPostCapture('/invoices', { invoice: DRAFT })
     await run(['invoices', 'create', '--customer', 'cst1', '--currency', 'USD', '--line', 'x|1|1.00', '--number', 'BSF2026000000148'])
     expect(cap.body).toMatchObject({ external_number: 'BSF2026000000148' })
-    const fin = mocks.mockPostCapture('/invoices/inv9x2/finalize', { invoice: { ...FINAL, number: null, number_text: 'PORTAL-1', external_number: 'PORTAL-1' } })
+    const fin = mocks.mockPostCapture('/invoices/inv9x2/finalize', { invoice: { ...FINAL, external_number: 'PORTAL-1', display_number: 'PORTAL-1' } })
     const r = await run(['invoices', 'finalize', 'inv9x2', '--number', 'PORTAL-1'])
     expect(fin.body).toMatchObject({ external_number: 'PORTAL-1' })
     expect(r.stdout).toContain('PORTAL-1')
     let seen = ''
-    server.use(http.get(`${TEST_BASE}/invoices`, ({ request }) => { seen = new URL(request.url).search; return HttpResponse.json({ invoices: [{ ...FINAL, number_text: 'BSF2026000000148' }] }) }))
+    server.use(http.get(`${TEST_BASE}/invoices`, ({ request }) => { seen = new URL(request.url).search; return HttpResponse.json({ invoices: [{ ...FINAL, display_number: 'BSF2026000000148' }] }) }))
     const list = await run(['invoices', '--external-number', 'BSF2026000000148'])
     expect(Object.fromEntries(new URLSearchParams(seen))).toEqual({ external_number: 'BSF2026000000148' })
     expect(list.stdout).toContain('BSF2026000000148')
@@ -167,6 +167,37 @@ describe('dtab invoices (numbers)', () => {
     }
   })
 
+  it('dates: finalize, pay, void and the list windows send days as they are; clear-external-number deletes', async () => {
+    const sent: Array<[string, string, unknown]> = []
+    const record = async (request: Request) => {
+      const url = new URL(request.url)
+      sent.push([request.method, url.pathname + url.search, request.method === 'POST' ? await request.json() : undefined])
+      return HttpResponse.json({ invoice: FINAL, invoices: [], transactions: [] })
+    }
+    server.use(
+      http.post(`${TEST_BASE}/invoices/:ref/:verb`, ({ request }) => record(request)),
+      http.get(`${TEST_BASE}/invoices`, ({ request }) => record(request)),
+      http.get(`${TEST_BASE}/transactions`, ({ request }) => record(request)),
+      http.delete(`${TEST_BASE}/invoices/:ref/external-number`, ({ request }) => record(request)),
+    )
+    await run(['invoices', 'finalize', 'i1', '--date', '2027-01-05', '--due', '2027-02-05'])
+    await run(['invoices', 'pay', 'i1', '--amount', '1.00', '--date', '2027-01-06'])
+    await run(['invoices', 'void', 'i1', '--date', '2027-01-07'])
+    await run(['invoices', '--from', '2027-01-01', '--to', '2027-01-31'])
+    await run(['invoices', 'ls', '--from', '2027-01-01'])
+    await run(['invoices', 'payments', '--from', '2027-01-01', '--to', '2027-01-31'])
+    await run(['invoices', 'clear-external-number', 'i1'])
+    expect(sent).toEqual([
+      ['POST', '/invoices/i1/finalize', { document_date: '2027-01-05', due_date: '2027-02-05' }],
+      ['POST', '/invoices/i1/payments', { amount_cents: 100, document_date: '2027-01-06' }],
+      ['POST', '/invoices/i1/void', { reason: '', void_date: '2027-01-07' }],
+      ['GET', '/invoices?from=2027-01-01&to=2027-01-31', undefined],
+      ['GET', '/invoices?from=2027-01-01', undefined],
+      ['GET', '/transactions?from=2027-01-01&to=2027-01-31', undefined],
+      ['DELETE', '/invoices/i1/external-number', undefined],
+    ])
+  })
+
   it('numbering shows the series, sets it, clears it', async () => {
     mocks.mockGet('/settings/numbering', { numbering: { prefix: 'BSF', digits: 9, yearly: true, next: 149, next_text: 'BSF2026000000149', updated_at: 1 } })
     const shown = await run(['invoices', 'numbering'])
@@ -179,7 +210,7 @@ describe('dtab invoices (numbers)', () => {
     }))
     const set = await run(['invoices', 'numbering', 'set', '--prefix', 'BSF', '--digits', '9', '--yearly', '--next', '148', '--time-zone', 'Europe/Istanbul'])
     expect(set.exitCode).toBe(0)
-    expect(body).toEqual({ prefix: 'BSF', digits: 9, yearly: true, next: 148, time_zone: 'Europe/Istanbul' })
+    expect(body).toEqual({ prefix: 'BSF', digits: 9, yearly: true, next: 148 }) // --time-zone is ignored since 2.0
     mocks.mockGet('/settings/numbering', { numbering: null })
     expect((await run(['invoices', 'numbering'])).stdout).toContain('1, 2, 3')
   })

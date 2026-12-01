@@ -42,10 +42,10 @@ describe('the tool set', () => {
     expect(tools.map((t) => [t.name, t.access, t.permission])).toEqual([
       ['invoice_list', 'read', 'invoice.read'], ['invoice_get', 'read', 'invoice.read'], ['invoice_numbering', 'read', 'invoice.read'], ['invoice_transactions', 'read', 'invoice.read'],
       ['invoice_create', 'write', 'invoice.write'], ['invoice_update', 'write', 'invoice.write'],
-      ['invoice_finalize', 'write', 'invoice.finalize'], ['invoice_set_external_number', 'write', 'invoice.fiscal_update'], ['invoice_record_payment', 'write', 'invoice.record_payment'],
+      ['invoice_finalize', 'write', 'invoice.finalize'], ['invoice_set_external_number', 'write', 'invoice.fiscal_update'], ['invoice_clear_external_number', 'write', 'invoice.fiscal_update'], ['invoice_record_payment', 'write', 'invoice.record_payment'],
       ['invoice_configure_numbering', 'write', 'invoice.configure'], ['invoice_void', 'write', 'invoice.void'],
     ])
-    expect(composeTools(tools)).toHaveLength(11)
+    expect(composeTools(tools)).toHaveLength(12)
     expect(() => composeTools(tools, invoiceTools())).toThrow(/duplicate/)
   })
   it('permission names are the ones invoice-service registers', async () => {
@@ -69,9 +69,9 @@ describe('the tool set', () => {
 })
 
 describe('through a real MCP client', () => {
-  it('lists the eleven tools; reads are hinted read-only, writes are not', async () => {
+  it('lists the twelve tools; reads are hinted read-only, writes are not', async () => {
     const t = (await (await session()).listTools()).tools
-    expect(t).toHaveLength(11)
+    expect(t).toHaveLength(12)
     expect(t.find((x) => x.name === 'invoice_get')!.annotations).toMatchObject({ readOnlyHint: true })
     for (const n of ['invoice_create', 'invoice_finalize', 'invoice_set_external_number', 'invoice_record_payment', 'invoice_void']) expect(t.find((x) => x.name === n)!.annotations, n).toMatchObject({ readOnlyHint: false })
     expect((t.find((x) => x.name === 'invoice_create')!.inputSchema as { required?: string[] }).required).toEqual(['customer_id', 'currency', 'lines'])
@@ -109,15 +109,15 @@ describe('through a real MCP client', () => {
     expect(calls).toEqual([['create', args], ['finalize', 'i1', { external_number: 'PORTAL-1' }], ['listPage', { limit: 100, external_number: 'PORTAL-1' }]])
     expect(await refused(c, 'invoice_create', { ...args, external_number: 'x'.repeat(65) })).toBeTruthy()
     const d = Object.fromEntries(invoiceTools().map((t) => [t.name, t.description]))
-    expect(d['invoice_create']).toMatch(/takes none from the organization's series/)
-    expect(d['invoice_finalize']).toMatch(/series does not advance/)
+    expect(d['invoice_create']).toMatch(/beside the internal number/)
+    expect(d['invoice_finalize']).toMatch(/kept beside the internal number/)
     expect(d['invoice_numbering']).toMatch(/next_text/)
     expect(d['invoice_configure_numbering']).toMatch(/administrator/)
     expect(d['invoice_configure_numbering']).toMatch(/never renumbers/)
     expect(d['invoice_configure_numbering']).toMatch(/invoice_numbering/)
   })
 
-  it('set_external_number: a write behind the fiscal permission, described as one-time', async () => {
+  it('set_external_number: a write behind the fiscal permission, described as changeable', async () => {
     const c = await session()
     expect(out(await c.callTool({ name: 'invoice_set_external_number', arguments: { ref: 'i1', external_number: 'GIB-1' } }))).toEqual({ invoice: { id: 'i1', external_number: 'GIB-1' } })
     expect(calls).toEqual([['setExternalNumber', 'i1', 'GIB-1']])
@@ -125,11 +125,36 @@ describe('through a real MCP client', () => {
     for (const bad of [{ ref: 'i1' }, { ref: 'i1', external_number: '' }, { ref: 'i1', external_number: 'x'.repeat(65) }]) expect(await refused(c, 'invoice_set_external_number', bad), JSON.stringify(bad)).toBeTruthy()
     expect(calls).toEqual([])
     const d = invoiceTools().find((t) => t.name === 'invoice_set_external_number')!.description
-    expect(d).toMatch(/one-time/)
+    expect(d).toMatch(/CHANGES/)
     expect(d).toMatch(/fiscal permission/)
     expect(d).toMatch(/WRITES/)
     const writer = await session({ permissions: async () => ['invoice.read', 'invoice.write', 'invoice.finalize'] })
     expect((await writer.listTools()).tools.map((x) => x.name)).not.toContain('invoice_set_external_number')
+  })
+
+  it('2.0: dates are checked days, the deprecated ms names still go through, and clear takes only a ref', async () => {
+    const seen: unknown[][] = []
+    const record = (name: string) => async (...a: unknown[]) => { seen.push([name, ...a]); return { lines: [] } }
+    const c = await session({ clients: () => ({ invoice: { finalize: record('finalize'), void: record('void'), recordPayment: record('pay'), clearExternalNumber: record('clear'), listPage: async (o: unknown) => { seen.push(['list', o]); return { invoices: [] } } } }) } as never)
+    await c.callTool({ name: 'invoice_finalize', arguments: { ref: 'i1', document_date: '2026-01-05', due_date: '2030-01-01' } })
+    await c.callTool({ name: 'invoice_finalize', arguments: { ref: 'i1', issued_at: 5, due_at: 9 } })
+    await c.callTool({ name: 'invoice_record_payment', arguments: { ref: 'i1', amount_cents: 1, document_date: '2026-01-06' } })
+    await c.callTool({ name: 'invoice_void', arguments: { ref: 'i1', void_date: '2026-01-07' } })
+    await c.callTool({ name: 'invoice_list', arguments: { from: '2026-01-01', to: '2026-01-31' } })
+    await c.callTool({ name: 'invoice_clear_external_number', arguments: { ref: 'i1' } })
+    expect(seen).toEqual([
+      ['finalize', 'i1', { document_date: '2026-01-05', due_date: '2030-01-01' }],
+      ['finalize', 'i1', { issued_at: 5, due_at: 9 }],
+      ['pay', 'i1', { amount_cents: 1, document_date: '2026-01-06' }],
+      ['void', 'i1', undefined, { void_date: '2026-01-07' }],
+      ['list', { limit: 100, from: '2026-01-01', to: '2026-01-31' }],
+      ['clear', 'i1'],
+    ])
+    seen.length = 0
+    for (const [name, bad] of [['invoice_finalize', { ref: 'i1', document_date: '2999-01-01' }], ['invoice_finalize', { ref: 'i1', due_date: 'soon' }], ['invoice_record_payment', { ref: 'i1', amount_cents: 1, document_date: '2026-02-30' }], ['invoice_clear_external_number', { ref: 'i1', external_number: 'x' }]] as const) {
+      expect(await refused(c, name, bad), JSON.stringify(bad)).toBeTruthy()
+    }
+    expect(seen).toEqual([])
   })
 
   it('record_payment: payment_id is passed on', async () => {

@@ -22,14 +22,29 @@ import type {
   TransactionRow,
 } from '@baseworks/invoice'
 import { generateShortId } from '@baseworks/core'
+import {
+  addDays,
+  compareDocumentDate,
+  compareDocumentOrder,
+  documentDateFromMs,
+  documentDateToMs,
+  parseDocumentDate,
+  periodOf,
+  resolveDocumentDate,
+  todayUtc,
+  type DocumentDate,
+} from '@baseworks/core/document-date'
 
 /** What a caller sends, as the routes hand it over: snake_case, the old names already renamed. */
 export interface CreateInvoiceInput { customer_id: string; currency: string; lines: InvoiceLineInput[]; metadata?: Metadata; external_number?: string }
 export interface UpdateInvoiceInput { customer_id?: string; lines?: InvoiceLineInput[]; metadata?: Metadata; external_number?: string | null }
-export interface FinalizeInvoiceInput { issued_at?: number; due_at?: number; external_number?: string }
-export interface RecordPaymentInput { amount_cents: number; method?: string; reference?: string; payment_id?: string }
+export interface FinalizeInvoiceInput { document_date?: string; due_date?: string; external_number?: string }
+export interface RecordPaymentInput { amount_cents: number; method?: string; reference?: string; payment_id?: string; document_date?: string }
+export interface VoidInvoiceInput { reason?: string; void_date?: string }
+/** `from` / `to`: calendar days, both included, compared with `document_date`. */
+export interface DateRange { from?: string; to?: string }
 /** The list's filters (1.1.0). All combine with AND. */
-export interface ListInvoicesOptions {
+export interface ListInvoicesOptions extends DateRange {
   limit?: number
   offset?: number
   status?: string
@@ -40,8 +55,8 @@ export interface ListInvoicesOptions {
   customer_id?: string
   external_number?: string
 }
-/** The mirror upsert as the route hands it over: the customer already resolved and named. */
-export type MirrorInput = Omit<MirrorInvoiceInput, 'customer_id'> & { customer_id: string; customer_name: string }
+/** The mirror upsert as the route hands it over: the customer resolved and named, the old ms dates already days. */
+export type MirrorInput = Omit<MirrorInvoiceInput, 'customer_id' | 'issued_at' | 'due_at' | 'paid_at' | 'voided_at' | 'document_date'> & { document_date: string; customer_id: string; customer_name: string }
 
 /**
  * Who caused a write, and the request it belongs to: `auditOf(c, { org_id })`
@@ -65,6 +80,8 @@ export class StoreError extends Error {
     readonly status: number,
     readonly code: string,
     message?: string,
+    /** More fields for the answer's body. */
+    readonly details?: Record<string, unknown>,
   ) {
     super(message ?? code)
     this.name = 'StoreError'
@@ -156,14 +173,29 @@ function fiscalOf(r: InvoiceRow): Fiscal | null {
   }
 }
 
-function toInvoice(r: InvoiceRow): InvoiceDto {
+// ── the days of a row (ADR 0010) ────────────────────────────────────────────
+// Rows folded from events before 2.0 hold epoch millis (`issued_at`, …) and no day: their day is that instant's in UTC.
+
+const dayOf = (day: string | null | undefined, ms: number | null | undefined): DocumentDate | null =>
+  day ? parseDocumentDate(day) : ms != null && ms > 0 ? documentDateFromMs(ms) : null
+const documentDateOf = (r: InvoiceRow) => dayOf(r.document_date, r.issued_at)
+const dueDateOf = (r: InvoiceRow) => dayOf(r.due_date, r.due_at)
+const paymentDateOf = (t: TransactionRow) => dayOf(t.document_date, null) ?? documentDateFromMs(t.created_at)
+
+/** What the row alone cannot say about an invoice written before 2.0: read from its payments and its stream. */
+interface Derived { paid_date?: DocumentDate | null; void_date?: DocumentDate | null; void_reason?: string | null }
+
+function toInvoice(r: InvoiceRow, derived: Derived = {}): InvoiceDto {
   const paid = r.status === 'paid'
+  const voided = r.status === 'void'
+  const number_text = r.number_text || (r.number > 0 ? String(r.number) : null)
   return {
     id: r.id,
     short_id: r.short_id,
     number: r.number > 0 ? r.number : null,
-    number_text: r.number_text || (r.number > 0 ? String(r.number) : null),
+    number_text,
     external_number: r.external_number || null,
+    display_number: r.external_number || number_text,
     status: r.status,
     customer_id: r.customer_id,
     customer_name: r.customer_name === '' ? null : r.customer_name,
@@ -174,8 +206,11 @@ function toInvoice(r: InvoiceRow): InvoiceDto {
     amount_paid_cents: r.amount_paid_cents,
     // A paid invoice owes nothing, whatever the entries add up to (a mirror may be paid before its payment is linked).
     balance_cents: paid ? 0 : r.total_cents - r.amount_paid_cents,
-    issued_at: r.issued_at > 0 ? r.issued_at : null,
-    due_at: r.due_at > 0 ? r.due_at : null,
+    document_date: documentDateOf(r),
+    due_date: dueDateOf(r),
+    paid_date: paid ? dayOf(r.paid_date, r.paid_at) ?? derived.paid_date ?? null : null,
+    void_date: voided ? dayOf(r.void_date, r.voided_at) ?? derived.void_date ?? null : null,
+    void_reason: voided ? r.void_reason || derived.void_reason || null : null,
     created_at: r.created_at,
     updated_at: r.updated_at,
     source: sourceOf(r),
@@ -265,8 +300,14 @@ export function createStore(fb: FoldBase) {
         : { status: { in: ['draft', 'void'] } }
       and.push({ or: opts.payment_status.map(one) })
     }
-    // Owed and past due: finalized (so unpaid or partly paid) with a due date that has gone by.
-    if (opts.overdue) and.push({ status: { eq: 'finalized' } }, { due_at: { gt: 0 } }, { due_at: { lt: Date.now() } })
+    // Owed and past due: finalized (so unpaid or partly paid) with a due date before today (UTC).
+    if (opts.overdue) {
+      const today = todayUtc()
+      and.push({ status: { eq: 'finalized' } }, { or: [
+        { due_date: { lt: today } },
+        { and: [{ due_date: { eq: null } }, { due_at: { gt: 0 } }, { due_at: { lt: documentDateToMs(today) } }] },
+      ] })
+    }
     if (opts.source) {
       and.push(opts.source === 'local' ? { or: [{ source: { eq: 'local' } }, { source: { eq: null } }] } : { source: { eq: opts.source } })
     }
@@ -276,32 +317,112 @@ export function createStore(fb: FoldBase) {
     return and.length ? { and } : undefined
   }
 
-  async function listInvoices(orgId: string, opts: ListInvoicesOptions = {}): Promise<InvoiceDto[]> {
+  // ── the list order: (document_date, created_at, id), newest first ─────────
+  //
+  // A row written since 2.0 holds its day; one folded from older events holds an instant (`issued_at` for an invoice,
+  // `created_at` for a payment) and no day. The read model cannot compare the two, so each kind is asked for apart, as
+  // many as the page can need, and the two are put in one order here. Rows with no date at all (drafts) come first.
+
+  /** The first `count` rows of a query, in as many reads as the read model's page size asks. */
+  async function take<T>(orgId: string, table: string, where: Record<string, unknown> | undefined, sort: string[], count: number): Promise<T[]> {
     const { q } = scoped(orgId)
-    const where = filterOf(opts)
-    const res = await q.query<InvoiceRow>('invoices', {
-      ...(where ? { where: where as never } : {}),
-      sort: ['-created_at', '-id'],
-      limit: opts.limit ?? 50,
-      offset: opts.offset ?? 0,
-    })
-    return res.rows.map(toInvoice)
+    const rows: T[] = []
+    while (rows.length < count) {
+      const limit = Math.min(count - rows.length, 10_000)
+      const res = await q.query<T>(table, { ...(where ? { where: where as never } : {}), sort, limit, offset: rows.length })
+      rows.push(...res.rows)
+      if (res.rows.length < limit) break
+    }
+    return rows
+  }
+
+  const both = (...parts: Array<Record<string, unknown> | undefined>): Record<string, unknown> => ({ and: parts.filter(Boolean) })
+
+  /** Refuses a window that is not one (`from` after `to`, or not a day). */
+  function checkRange(r: DateRange): DateRange {
+    if (r.from !== undefined) parseDocumentDate(r.from)
+    if (r.to !== undefined) parseDocumentDate(r.to)
+    periodOf(todayUtc(), r)
+    return r
+  }
+
+  const dayBounds = (column: string, r: DateRange) => [
+    ...(r.from !== undefined ? [{ [column]: { gte: r.from } }] : []),
+    ...(r.to !== undefined ? [{ [column]: { lte: r.to } }] : []),
+  ]
+  const msBounds = (column: string, r: DateRange) => [
+    ...(r.from !== undefined ? [{ [column]: { gte: documentDateToMs(parseDocumentDate(r.from)) } }] : []),
+    ...(r.to !== undefined ? [{ [column]: { lt: documentDateToMs(addDays(parseDocumentDate(r.to), 1)) } }] : []),
+  ]
+
+  /** Newest first by (document_date, created_at, id). */
+  function newestFirst<T extends { id: string; created_at: number }>(rows: T[], day: (r: T) => string): T[] {
+    const key = (r: T) => ({ id: r.id, created_at: r.created_at, document_date: day(r) })
+    return rows.sort((a, b) => compareDocumentOrder(key(b), key(a)))
+  }
+
+  async function invoiceRows(orgId: string, where: Record<string, unknown> | undefined, range: DateRange, limit: number, offset: number): Promise<InvoiceRow[]> {
+    const need = offset + limit
+    const windowed = range.from !== undefined || range.to !== undefined
+    const undated = windowed ? [] : await take<InvoiceRow>(orgId, 'invoices',
+      both(where, { document_date: { eq: null } }, { or: [{ issued_at: { eq: null } }, { issued_at: { lte: 0 } }] }), ['-created_at', '-id'], need)
+    if (undated.length >= need) return undated.slice(offset, need)
+    const rest = need - undated.length
+    const dated = await take<InvoiceRow>(orgId, 'invoices',
+      both(where, { document_date: { ne: null } }, ...dayBounds('document_date', range)), ['-document_date', '-created_at', '-id'], rest)
+    const legacy = both(where, { document_date: { eq: null } }, { issued_at: { gt: 0 } }, ...msBounds('issued_at', range))
+    let old = await take<InvoiceRow>(orgId, 'invoices', legacy, ['-issued_at', '-id'], rest)
+    if (old.length === rest && rest > 0) {
+      // inside one day the order is by created_at, not by the old instant: take the whole of the last day
+      const last = documentDateFromMs(old[old.length - 1]!.issued_at!)
+      const day = await take<InvoiceRow>(orgId, 'invoices', both(legacy, ...msBounds('issued_at', { from: last, to: last })), ['-created_at', '-id'], Number.MAX_SAFE_INTEGER)
+      old = [...old.filter((r) => documentDateFromMs(r.issued_at!) !== last), ...day]
+    }
+    return [...undated, ...newestFirst([...dated, ...old], (r) => documentDateOf(r)!)].slice(offset, need)
+  }
+
+  /** The payment entries of a query, newest first by (document_date, created_at, id). */
+  async function transactionRows(orgId: string, where: Record<string, unknown> | undefined, range: DateRange, count: number): Promise<TransactionRow[]> {
+    const dated = await take<TransactionRow>(orgId, 'transactions',
+      both(where, { document_date: { ne: null } }, ...dayBounds('document_date', range)), ['-document_date', '-created_at', '-id'], count)
+    const old = await take<TransactionRow>(orgId, 'transactions',
+      both(where, { document_date: { eq: null } }, ...msBounds('created_at', range)), ['-created_at', '-id'], count)
+    return newestFirst([...dated, ...old], paymentDateOf).slice(0, count)
+  }
+
+  /** The invoices as answered: what a row from before 2.0 does not say is read from its payments and its stream. */
+  async function present(orgId: string, rows: InvoiceRow[]): Promise<InvoiceDto[]> {
+    const derived = new Map<string, Derived>()
+    const unpaidDay = rows.filter((r) => r.status === 'paid' && !dayOf(r.paid_date, r.paid_at)).map((r) => r.id)
+    if (unpaidDay.length) {
+      // the payment that settled it is the last one recorded
+      const entries = await take<TransactionRow>(orgId, 'transactions', both({ invoice_id: { in: unpaidDay } }, { kind: { eq: 'payment' } }), ['-created_at', '-id'], Number.MAX_SAFE_INTEGER)
+      for (const t of entries) if (!derived.has(t.invoice_id)) derived.set(t.invoice_id, { paid_date: paymentDateOf(t) })
+    }
+    for (const r of rows) {
+      if (r.status !== 'void' || sourceOf(r) !== 'local' || dayOf(r.void_date, r.voided_at)) continue
+      const event = (await scoped(orgId).events(r.id, 0)).find((e) => e.type === 'InvoiceVoided')
+      const payload = event?.payload as { reason?: string; at?: number } | undefined
+      if (payload) derived.set(r.id, { void_date: dayOf(null, payload.at), void_reason: payload.reason || null })
+    }
+    return rows.map((r) => toInvoice(r, derived.get(r.id)))
+  }
+
+  async function listInvoices(orgId: string, opts: ListInvoicesOptions = {}): Promise<InvoiceDto[]> {
+    const rows = await invoiceRows(orgId, filterOf(opts), checkRange(opts), opts.limit ?? 50, opts.offset ?? 0)
+    return present(orgId, rows)
   }
 
   async function paymentsOf(orgId: string, invoice_id: string): Promise<InvoicePayment[]> {
-    const { q } = scoped(orgId)
-    const res = await q.query<TransactionRow>('transactions', {
-      where: { and: [{ invoice_id: { eq: invoice_id } }, { kind: { eq: 'payment' } }] } as never,
-      sort: ['created_at'],
-      limit: 500,
-    })
-    return res.rows.map((t) => ({
+    const rows = await transactionRows(orgId, both({ invoice_id: { eq: invoice_id } }, { kind: { eq: 'payment' } }), {}, 500)
+    return rows.reverse().map((t) => ({
       payment_id: t.payment_id || t.id,
       amount_cents: t.amount_cents,
       currency: t.currency,
       method: t.method === '' ? null : t.method,
       reference: t.reference === '' ? null : t.reference,
-      paid_at: t.created_at,
+      document_date: paymentDateOf(t),
+      created_at: t.created_at,
     }))
   }
 
@@ -309,7 +430,7 @@ export function createStore(fb: FoldBase) {
   async function getInvoice(orgId: string, ref: string, o: { payments?: boolean } = {}): Promise<InvoiceDto | null> {
     const row = await rowByRef(orgId, ref)
     if (!row) return null
-    const invoice = toInvoice(row)
+    const [invoice] = (await present(orgId, [row])) as [InvoiceDto]
     return o.payments ? { ...invoice, payments: await paymentsOf(orgId, row.id) } : invoice
   }
 
@@ -381,25 +502,49 @@ export function createStore(fb: FoldBase) {
     return { version: v, last: e ? { type: e.type, payload: e.payload as Record<string, any> } : null }
   }
 
-  type Settings = { prefix: string; digits: number; yearly: boolean; next: number; next_key: string; time_zone?: string; at: number }
+  type Settings = { prefix: string; digits: number; yearly: boolean; next: number; next_key: string; at: number }
   async function settingsOf(orgId: string): Promise<Settings | null> {
     const { last } = await lastEvent(orgId, SETTINGS)
     return last?.type === 'NumberingConfigured' ? (last.payload as Settings) : null
   }
 
-  /** The series key of an invoice issued at `issued_at`: '' without a series; the prefix, and the year when it restarts yearly. */
-  const keyOf = (s: Settings | null, issued_at: number) => (s ? `${s.prefix}:${s.yearly ? issueYear(s, issued_at) : ''}` : '')
-  /** The calendar year of the issue date as the organization's time zone has it (UTC when none is set): an invoice issued at 00:30 on 1 January in Istanbul belongs to the new year's series. */
-  const issueYear = (s: Settings, issued_at: number) =>
-    new Intl.DateTimeFormat('en-US', { timeZone: s.time_zone || 'UTC', year: 'numeric' }).formatToParts(new Date(issued_at)).find((p) => p.type === 'year')!.value
-  const textOf = (s: Settings | null, issued_at: number, n: number) =>
-    s ? `${s.prefix}${issueYear(s, issued_at)}${String(n).padStart(s.digits, '0')}` : String(n)
+  /** The calendar year of a document date: its first four digits. */
+  const yearOf = (day: DocumentDate) => day.slice(0, 4)
+  /** The series key of an invoice dated `day`: '' without a series; the prefix, and the year when it restarts yearly. */
+  const keyOf = (s: Settings | null, day: DocumentDate) => (s ? `${s.prefix}:${s.yearly ? yearOf(day) : ''}` : '')
+  const textOf = (s: Settings | null, day: DocumentDate, n: number) => (s ? `${s.prefix}${yearOf(day)}${String(n).padStart(s.digits, '0')}` : String(n))
+
+  /** The invoices numbered under a series key. A void one keeps its number, so it counts. */
+  const numbered = (key: string) => [{ number: { gt: 0 } }, key === '' ? { or: [{ series_key: { eq: '' } }, { series_key: { eq: null } }] } : { series_key: { eq: key } }]
+
+  /** The latest dated of the invoices numbered under a series key, or null while there is none. */
+  async function latestDated(orgId: string, key: string): Promise<{ row: InvoiceRow; document_date: DocumentDate } | null> {
+    const rows = [
+      ...(await take<InvoiceRow>(orgId, 'invoices', both(...numbered(key), { document_date: { ne: null } }), ['-document_date', '-number'], 1)),
+      ...(await take<InvoiceRow>(orgId, 'invoices', both(...numbered(key), { document_date: { eq: null } }, { issued_at: { gt: 0 } }), ['-issued_at', '-number'], 1)),
+    ]
+    return rows
+      .map((row) => ({ row, document_date: documentDateOf(row)! }))
+      .sort((a, b) => compareDocumentDate(b.document_date, a.document_date))[0] ?? null
+  }
+
+  /** Numbers and document dates rise together: nothing is numbered before the latest numbered invoice of its series. */
+  async function checkDateInSeries(orgId: string, key: string, document_date: DocumentDate): Promise<void> {
+    const latest = await latestDated(orgId, key)
+    if (!latest || compareDocumentDate(document_date, latest.document_date) >= 0) return
+    const number_text = latest.row.number_text || String(latest.row.number)
+    throw new StoreError(
+      409,
+      'date_before_series',
+      `Invoice ${number_text} is already numbered and dated ${latest.document_date}: an invoice of the same series cannot be dated ${document_date}`,
+      { latest_invoice_id: latest.row.id, latest_number_text: number_text, latest_document_date: latest.document_date },
+    )
+  }
 
   /** The highest counter finalized under a series key (0 when none). */
   async function highest(orgId: string, key: string): Promise<number> {
     const { q } = scoped(orgId)
-    const inKey = key === '' ? { or: [{ series_key: { eq: '' } }, { series_key: { eq: null } }] } : { series_key: { eq: key } }
-    const res = await q.query<InvoiceRow>('invoices', { where: { and: [{ number: { gt: 0 } }, inKey] } as never, sort: ['-number'], limit: 1 })
+    const res = await q.query<InvoiceRow>('invoices', { where: both(...numbered(key)) as never, sort: ['-number'], limit: 1 })
     return res.rows[0]?.number ?? 0
   }
 
@@ -412,13 +557,13 @@ export function createStore(fb: FoldBase) {
   async function getNumbering(orgId: string): Promise<Numbering | null> {
     const s = await settingsOf(orgId)
     if (!s) return null
-    const now = Date.now()
-    const next = await counterFor(orgId, s, keyOf(s, now))
-    return { prefix: s.prefix, digits: s.digits, yearly: s.yearly, time_zone: s.time_zone || 'UTC', next, next_text: textOf(s, now, next), updated_at: s.at }
+    const today = todayUtc()
+    const next = await counterFor(orgId, s, keyOf(s, today))
+    return { prefix: s.prefix, digits: s.digits, yearly: s.yearly, next, next_text: textOf(s, today, next), updated_at: s.at }
   }
 
   /**
-   * Set the series. The shape is the e-Fatura one: a prefix of 3 uppercase letters or digits, then the issue year, then a
+   * Set the series. The shape is the e-Fatura one: a prefix of 3 uppercase letters or digits, then the year of the document date, then a
    * counter zero-padded to `digits`. It never renumbers anything finalized; it only decides the numbers still to come, and
    * the counter can only go forward (`next` at or below what the series already issued is `409 next_behind`).
    */
@@ -430,12 +575,10 @@ export function createStore(fb: FoldBase) {
       throw new StoreError(400, 'bad_numbering', `next is a whole number from 1 to ${10 ** input.digits - 1} for ${input.digits} digits`)
     }
     const current = await settingsOf(orgId)
-    // Omitted: the zone stays as it was (UTC if it was never set), so changing the width cannot silently move the year.
-    const time_zone = input.time_zone === undefined ? (current?.time_zone ?? '') : checkTimeZone(input.time_zone)
     const { numbering } = scoped(orgId)
     const now = Date.now()
-    const candidate: Settings = { prefix: input.prefix, digits: input.digits, yearly: input.yearly, next: 1, next_key: '', time_zone, at: now }
-    const key = keyOf(candidate, now)
+    const candidate: Settings = { prefix: input.prefix, digits: input.digits, yearly: input.yearly, next: 1, next_key: '', at: now }
+    const key = keyOf(candidate, todayUtc())
     const issued = await highest(orgId, key)
     if (input.next !== undefined && input.next <= issued) {
       throw new StoreError(409, 'next_behind', `The series ${key} has already issued ${issued}: next must be above it`)
@@ -445,7 +588,7 @@ export function createStore(fb: FoldBase) {
     for (let attempt = 0; attempt < 5; attempt++) {
       const { version } = await lastEvent(orgId, SETTINGS)
       try {
-        await numbering.emit(SETTINGS, version, 'NumberingConfigured', { prefix: input.prefix, digits: input.digits, yearly: input.yearly, next, next_key: key, ...(time_zone ? { time_zone } : {}), at: now }, audit)
+        await numbering.emit(SETTINGS, version, 'NumberingConfigured', { prefix: input.prefix, digits: input.digits, yearly: input.yearly, next, next_key: key, at: now }, audit)
         return (await getNumbering(orgId))!
       } catch (e) {
         if (!(e instanceof FoldBaseError && e.status === 409)) throw e
@@ -501,20 +644,6 @@ export function createStore(fb: FoldBase) {
     } catch { /* a claim left behind expires on its own */ }
   }
 
-  /** An IANA time zone name the runtime knows (`Europe/Istanbul`, `UTC`). Offsets such as `+03:00` are not names. */
-  const checkTimeZone = (v: string): string => {
-    const bad = () => new StoreError(400, 'bad_numbering', `time_zone is an IANA time zone name such as Europe/Istanbul (got '${v}')`)
-    if (!/^[A-Za-z]/.test(v)) throw bad()
-    let known: string
-    try {
-      known = new Intl.DateTimeFormat('en-US', { timeZone: v }).resolvedOptions().timeZone
-    } catch {
-      throw bad()
-    }
-    // the runtime's spelling when it only differs in case; otherwise the name as given (it may answer an older alias)
-    return known.toLowerCase() === v.toLowerCase() ? known : v
-  }
-
   const checkExternalNumber = (v: string | undefined): string => {
     if (v === undefined || v === '') return ''
     if (v.length > 64) throw new StoreError(400, 'bad_external_number', 'external_number is at most 64 characters')
@@ -523,12 +652,16 @@ export function createStore(fb: FoldBase) {
   }
 
   /**
-   * An external number is unique in an organization among its non-void invoices. Written like a counter claim: the stream of
-   * the number decides between two writers. A claim whose invoice really holds the number (and is not void) is a refusal.
-   * One that does not (yet) is in flight while that invoice's stream is still at the version the claiming write emits at
-   * (`invoice_version`; 0 for an invoice not drafted yet): it is waited for, and taken over once it is no longer fresh.
-   * Once the stream has moved, that write has happened or can no longer happen, so the invoice is the truth.
+   * An external number is unique in an organization among the invoices that hold one, void ones included: it is moved by
+   * clearing it first. Written like a counter claim: the stream of the number decides between two writers. A claim whose
+   * invoice really holds the number is a refusal. One that does not (yet) is in flight while that invoice's stream is
+   * still at the version the claiming write emits at (`invoice_version`; 0 for an invoice not drafted yet): it is waited
+   * for, and taken over once it is no longer fresh. Once the stream has moved, that write has happened or can no longer
+   * happen, so the invoice is the truth. Invoices are also asked directly, for holders from before 2.0, when a void
+   * invoice let its number go to another one.
    */
+  const taken = (external_number: string) => new StoreError(409, 'external_number_taken', `Another invoice already has the number ${external_number}`)
+
   async function claimExternalNumber(orgId: string, external_number: string, invoice_id: string, invoice_version: number, audit: Audit): Promise<void> {
     const { numbering, q, version: versionOf } = scoped(orgId)
     const stream = externalStream(external_number)
@@ -545,14 +678,14 @@ export function createStore(fb: FoldBase) {
           // the version first, then the row, as loadForWrite does
           const holder_version = await versionOf(holder_id)
           const holder = (await q.query<InvoiceRow>('invoices', { where: { id: { eq: holder_id } }, limit: 1 })).rows[0]
-          if (holder && holder.external_number === external_number && holder.status !== 'void') {
-            throw new StoreError(409, 'external_number_taken', `Another invoice already has the number ${external_number}`)
-          }
+          if (holder && holder.external_number === external_number) throw taken(external_number)
           // a claim written before 1.2.1 says no version: it is in flight only while its invoice is not there
           const in_flight = claimed_at === undefined ? !holder : holder_version <= claimed_at
           if (in_flight && Date.now() - Number(last.payload['at'] ?? 0) < CLAIM_LEASE_MS) { await claimPause(15); continue }
         }
       }
+      const others = await q.query<InvoiceRow>('invoices', { where: both({ external_number: { eq: external_number } }, { id: { ne: invoice_id } }) as never, limit: 1 })
+      if (others.rows[0]) throw taken(external_number)
       try {
         await numbering.emit(stream, version, 'ExternalNumberClaimed', { external_number, invoice_id, invoice_version, at: Date.now() }, audit)
         return
@@ -563,32 +696,43 @@ export function createStore(fb: FoldBase) {
     throw new StoreError(409, 'conflict', `The number ${external_number} is being claimed by another write — retry`)
   }
 
+  /** What may have its external number written once issued: not a draft (that is an update), not a Stripe mirror. */
+  function checkExternalTarget(row: InvoiceRow, what: string): void {
+    // a hand-entered (`manual`) document takes it; a Stripe invoice's numbers are Stripe's
+    if (sourceOf(row) === 'stripe') refuseMirror(row, what)
+    if (row.status === 'draft') throw new StoreError(409, 'use_update', 'This is a draft: set external_number by updating it, or when finalizing')
+  }
+
   /**
-   * The number another system gave an invoice that is already issued (the e-Arşiv / GİB portal's), recorded once. This is
-   * fiscal identity, so it has its own route and permission; editing an issued invoice stays closed. `number`,
-   * `number_text` and the series are not touched: what was issued is never renumbered. A wrong number is not corrected
-   * here: void the invoice and issue it again.
+   * The number another system gave an invoice already issued (the e-Arşiv / GİB portal's): set, or changed, on a
+   * finalized, paid or void one. This is fiscal identity, so it has its own route and permission; editing an issued
+   * invoice stays closed. `number`, `number_text` and the series are not touched. The event carries what it was.
    */
   async function setExternalNumber(orgId: string, ref: string, value: string, audit: Audit): Promise<InvoiceDto> {
     const { row, expected } = await loadForWrite(orgId, ref)
-    // a hand-entered (`manual`) document takes it; a Stripe invoice's numbers are Stripe's
-    if (sourceOf(row) === 'stripe') refuseMirror(row, 'setting an external number')
-    if (row.status === 'void') throw new StoreError(409, 'void', 'A void invoice takes no external number')
-    if (row.status === 'draft') throw new StoreError(409, 'use_update', 'This is a draft: set external_number by updating it, or when finalizing')
+    checkExternalTarget(row, 'setting an external number')
     const external_number = checkExternalNumber(value)
     if (!external_number) throw new StoreError(400, 'bad_external_number', 'external_number is required')
-    const had = row.external_number ?? ''
-    if (had === external_number) return toInvoice(row)
-    if (had) throw new StoreError(409, 'external_number_set', `This invoice already has the external number ${had}`)
+    const previous = row.external_number ?? ''
+    if (previous === external_number) return (await getInvoice(orgId, row.id))!
     await claimExternalNumber(orgId, external_number, row.id, expected, audit)
-    await scoped(orgId).invoices.emit(row.id, expected, 'InvoiceExternalNumberSet', { external_number, at: Date.now() }, audit).catch(throwIfConflict)
+    await scoped(orgId).invoices.emit(row.id, expected, 'InvoiceExternalNumberSet', { external_number, previous, at: Date.now() }, audit).catch(throwIfConflict)
+    return (await getInvoice(orgId, row.id))!
+  }
+
+  /** Take the external number off an issued invoice, which frees it for another. Nothing to clear writes nothing. */
+  async function clearExternalNumber(orgId: string, ref: string, audit: Audit): Promise<InvoiceDto> {
+    const { row, expected } = await loadForWrite(orgId, ref)
+    checkExternalTarget(row, 'clearing an external number')
+    const previous = row.external_number ?? ''
+    if (previous) await scoped(orgId).invoices.emit(row.id, expected, 'InvoiceExternalNumberCleared', { previous, at: Date.now() }, audit).catch(throwIfConflict)
     return (await getInvoice(orgId, row.id))!
   }
 
   /**
-   * Issue a draft. Its number is, in this order: the external number it carries (then the invoice's number IS that number and
-   * the organization's series does not advance, so the two cannot disagree), or the next counter of the organization's series
-   * (`BSF2026000000149`), or the next plain counter (1, 2, 3).
+   * Issue a draft, dated `document_date` (today, UTC, when not given). It takes the next counter of the organization's
+   * series (`BSF2026000000149`), or the next plain counter (1, 2, 3), always: an external number is kept beside it.
+   * A date before the series' latest numbered invoice is refused.
    */
   async function finalizeInvoice(orgId: string, ref: string, input: FinalizeInvoiceInput, audit: Audit): Promise<InvoiceDto> {
     const { row, expected } = await loadForWrite(orgId, ref)
@@ -599,39 +743,34 @@ export function createStore(fb: FoldBase) {
     if (!lines.length) throw new StoreError(400, 'no_lines', 'Cannot finalize an invoice with no lines')
     const given = checkExternalNumber(input.external_number)
     const had = row.external_number ?? ''
-    if (given && had && given !== had) throw new StoreError(409, 'external_number_set', `This invoice already has the external number ${had}`)
+    if (given && had && given !== had) throw new StoreError(409, 'external_number_set', `This draft already has the external number ${had}: change it by updating the draft`)
     const external_number = given || had
+    const document_date = resolveDocumentDate(input.document_date)
+    const due_date = input.due_date === undefined ? undefined : parseDocumentDate(input.due_date)
+    const s = await settingsOf(orgId)
+    const series_key = keyOf(s, document_date)
+    // asked before anything is claimed, so a refusal leaves nothing behind
+    await checkDateInSeries(orgId, series_key, document_date)
     if (external_number && external_number !== had) await claimExternalNumber(orgId, external_number, row.id, expected, audit)
-    const now = Date.now()
-    const issued_at = input.issued_at ?? now
-
-    let number = 0
-    let number_text = external_number
-    let series_key = ''
-    let claimed: { key: string; n: number } | null = null
-    if (!external_number) {
-      const s = await settingsOf(orgId)
-      series_key = keyOf(s, issued_at)
-      number = await claimNumber(orgId, s, series_key, row.id, audit)
-      number_text = textOf(s, issued_at, number)
-      claimed = { key: series_key, n: number }
-    }
+    const number = await claimNumber(orgId, s, series_key, row.id, audit)
     try {
+      // and again with the number held: every lower one is finalized by now, so a finalize racing this one is seen
+      await checkDateInSeries(orgId, series_key, document_date)
       await invoices.emit(row.id, expected, 'InvoiceFinalized', {
         number,
-        number_text,
+        number_text: textOf(s, document_date, number),
         series_key,
         external_number,
         lines: JSON.stringify(lines), // the snapshot, in snake_case whichever release wrote the draft
         subtotal_cents: row.subtotal_cents,
         total_cents: row.total_cents,
-        issued_at,
-        due_at: input.due_at ?? 0,
-        at: now,
+        document_date,
+        ...(due_date ? { due_date } : {}),
+        at: Date.now(),
       }, audit)
     } catch (e) {
       // not finalized: the number goes back, so the series has no hole
-      if (claimed) await releaseNumber(orgId, claimed.key, claimed.n, row.id, audit)
+      await releaseNumber(orgId, series_key, number, row.id, audit)
       return throwIfConflict(e)
     }
     return (await getInvoice(orgId, row.id))!
@@ -647,6 +786,7 @@ export function createStore(fb: FoldBase) {
     if (!Number.isInteger(input.amount_cents) || input.amount_cents <= 0) {
       throw new StoreError(400, 'bad_amount', 'amount_cents must be a positive integer')
     }
+    const document_date = resolveDocumentDate(input.document_date)
 
     if (input.payment_id) {
       // The same payment_id twice changes nothing. The transaction of a payment_id has an id made from it, so two racing
@@ -656,7 +796,7 @@ export function createStore(fb: FoldBase) {
       if (found && found.invoice_id !== row.id) {
         throw new StoreError(409, 'payment_id_taken', 'That payment_id is recorded on another invoice')
       }
-      if (found) return (await healPayment(orgId, row.id, input, audit))!
+      if (found) return (await healPayment(orgId, row.id, input, found, audit))!
     } else if (input.reference) {
       // Older callers: a payment already recorded under this reference is a no-op, so a retry can't double-apply it.
       const dup = await q.query<TransactionRow>('transactions', { where: { invoice_id: { eq: row.id }, reference: { eq: input.reference } }, limit: 1 })
@@ -676,6 +816,8 @@ export function createStore(fb: FoldBase) {
     }
     const amount_paid_cents = row.amount_paid_cents + input.amount_cents
     const status = (amount_paid_cents >= row.total_cents || (mirrored && row.status === 'paid') ? 'paid' : 'finalized') as 'paid' | 'finalized'
+    // The settling payment gives the paid date. A mirror the provider already calls paid keeps the provider's.
+    const paid_date = status === 'paid' ? (mirrored && row.status === 'paid' ? dayOf(row.paid_date, row.paid_at) : null) ?? document_date : undefined
     const now = Date.now()
     const txn = {
       invoice_id: row.id,
@@ -688,6 +830,7 @@ export function createStore(fb: FoldBase) {
       method: input.method ?? '',
       reference: input.reference ?? '',
       ...(input.payment_id ? { payment_id: input.payment_id } : {}),
+      document_date,
       at: now,
     }
     const paymentEvent = {
@@ -697,6 +840,8 @@ export function createStore(fb: FoldBase) {
       method: input.method ?? '',
       reference: input.reference ?? '',
       ...(input.payment_id ? { payment_id: input.payment_id } : {}),
+      document_date,
+      ...(paid_date ? { paid_date } : {}),
       at: now,
     }
     if (input.payment_id) {
@@ -722,7 +867,7 @@ export function createStore(fb: FoldBase) {
    * first call died after the ledger write and before the invoice write, the invoice is behind its ledger and this
    * writes the missing payment event.
    */
-  async function healPayment(orgId: string, id: string, input: RecordPaymentInput, audit: Audit): Promise<InvoiceDto | null> {
+  async function healPayment(orgId: string, id: string, input: RecordPaymentInput, entry: TransactionRow, audit: Audit): Promise<InvoiceDto | null> {
     const { invoices, q } = scoped(orgId)
     const { row, expected } = await loadForWrite(orgId, id)
     const all = await q.query<TransactionRow>('transactions', { where: { and: [{ invoice_id: { eq: row.id } }, { kind: { eq: 'payment' } }] } as never, limit: 1000 })
@@ -732,7 +877,11 @@ export function createStore(fb: FoldBase) {
       const status = (amount_paid_cents >= row.total_cents || row.status === 'paid' ? 'paid' : 'finalized') as 'paid' | 'finalized'
       await invoices.emit(row.id, expected, 'PaymentRecorded', {
         amount_cents: ledger - row.amount_paid_cents, amount_paid_cents, status,
-        method: input.method ?? '', reference: input.reference ?? '', payment_id: input.payment_id as string, at: Date.now(),
+        method: input.method ?? '', reference: input.reference ?? '', payment_id: input.payment_id as string,
+        // the day the ledger entry says, not the retry's
+        document_date: paymentDateOf(entry),
+        ...(status === 'paid' ? { paid_date: dayOf(row.paid_date, row.paid_at) ?? paymentDateOf(entry) } : {}),
+        at: Date.now(),
       }, audit).catch(throwIfConflict)
     }
     return getInvoice(orgId, row.id)
@@ -751,23 +900,20 @@ export function createStore(fb: FoldBase) {
       method: r.method === '' ? null : r.method,
       reference: r.reference === '' ? null : r.reference,
       payment_id: r.payment_id || null,
+      document_date: paymentDateOf(r),
       created_at: r.created_at,
     }
   }
 
-  async function listTransactions(orgId: string, opts: { invoice_id?: string; limit?: number; offset?: number } = {}): Promise<TransactionDto[]> {
-    const { q } = scoped(orgId)
+  async function listTransactions(orgId: string, opts: DateRange & { invoice_id?: string; limit?: number; offset?: number } = {}): Promise<TransactionDto[]> {
     const where = opts.invoice_id ? { invoice_id: { eq: opts.invoice_id } } : undefined
-    const res = await q.query<TransactionRow>('transactions', {
-      ...(where ? { where } : {}),
-      sort: ['-created_at', '-id'],
-      limit: opts.limit ?? 100,
-      offset: opts.offset ?? 0,
-    })
-    return res.rows.map(toTransaction)
+    const limit = opts.limit ?? 100
+    const offset = opts.offset ?? 0
+    const rows = await transactionRows(orgId, where, checkRange(opts), offset + limit)
+    return rows.slice(offset).map(toTransaction)
   }
 
-  async function voidInvoice(orgId: string, ref: string, reason: string, audit: Audit): Promise<InvoiceDto> {
+  async function voidInvoice(orgId: string, ref: string, input: VoidInvoiceInput, audit: Audit): Promise<InvoiceDto> {
     const { row, expected } = await loadForWrite(orgId, ref)
     refuseMirror(row, 'voiding')
     const { invoices } = scoped(orgId)
@@ -777,7 +923,8 @@ export function createStore(fb: FoldBase) {
     // reversing entry (use a credit note / refund instead, when that lands).
     if (row.status === 'paid') throw new StoreError(409, 'already_paid', 'Cannot void a paid invoice')
     if (row.amount_paid_cents > 0) throw new StoreError(409, 'has_payments', 'Cannot void an invoice with recorded payments')
-    await invoices.emit(row.id, expected, 'InvoiceVoided', { reason, at: Date.now() }, audit).catch(throwIfConflict)
+    const void_date = resolveDocumentDate(input.void_date)
+    await invoices.emit(row.id, expected, 'InvoiceVoided', { reason: input.reason ?? '', void_date, at: Date.now() }, audit).catch(throwIfConflict)
     return (await getInvoice(orgId, row.id))!
   }
 
@@ -801,7 +948,7 @@ export function createStore(fb: FoldBase) {
       throw new StoreError(409, 'source_mismatch', `That document is already mirrored with source ${sourceOf(existing)}`)
     }
     if (existing && (existing.provider_updated_at ?? 0) > input.provider_updated_at) {
-      return { invoice: toInvoice(existing), created: false, stale: true }
+      return { invoice: (await present(orgId, [existing]))[0]!, created: false, stale: true }
     }
     // the document's own refs replace the one with the same key; refs of other systems stay
     const others = parseJson<ExternalRef[]>(existing?.external_refs, []).filter((r) => `${r.system}:${r.id}` !== key)
@@ -809,6 +956,12 @@ export function createStore(fb: FoldBase) {
     const priced = input.lines.map((l) => ({ description: l.description, quantity: l.quantity, unit_price_cents: l.unit_price_cents, amount_cents: l.amount_cents, product_id: l.product_id ?? null }))
     const paid_in = existing?.amount_paid_cents ?? 0
     const status = (input.status === 'void' ? 'void' : input.status === 'paid' || paid_in >= input.total_cents ? 'paid' : 'finalized') as 'void' | 'paid' | 'finalized'
+    const document_date = resolveDocumentDate(input.document_date)
+    const day = (v: string | undefined) => (v === undefined ? undefined : parseDocumentDate(v))
+    const due_date = day(input.due_date)
+    // a provider that calls it paid without saying when keeps the day a linked payment gave it
+    const paid_date = day(input.paid_date) ?? (status === 'paid' && existing ? dayOf(existing.paid_date, existing.paid_at) ?? undefined : undefined)
+    const void_date = day(input.void_date)
     const payload = {
       source: input.source,
       mirror_key: key,
@@ -822,18 +975,27 @@ export function createStore(fb: FoldBase) {
       total_cents: input.total_cents,
       amount_paid_cents: paid_in,
       status,
-      issued_at: input.issued_at,
-      due_at: input.due_at ?? 0,
-      paid_at: input.paid_at ?? 0,
-      voided_at: input.voided_at ?? 0,
+      document_date,
+      ...(due_date ? { due_date } : {}),
+      ...(paid_date ? { paid_date } : {}),
+      ...(void_date ? { void_date } : {}),
       provider_updated_at: input.provider_updated_at,
       metadata: JSON.stringify(checkMetadata(input.metadata ?? {})),
       short_id: existing?.short_id ?? generateShortId(),
       created_at: existing?.created_at ?? Date.now(),
     }
     if (existing) {
-      const same = (Object.keys(payload) as Array<keyof typeof payload>).every((k) => String((existing as unknown as Record<string, unknown>)[k] ?? '') === String(payload[k]))
-      if (same) return { invoice: toInvoice(existing), created: false }
+      // compared as days, so a document stored before 2.0 and delivered again writes nothing
+      const stored: Record<string, unknown> = {
+        ...(existing as unknown as Record<string, unknown>),
+        document_date: documentDateOf(existing),
+        due_date: dueDateOf(existing),
+        paid_date: dayOf(existing.paid_date, existing.paid_at),
+        void_date: dayOf(existing.void_date, existing.voided_at),
+      }
+      const keys = new Set([...Object.keys(payload), 'due_date', 'paid_date', 'void_date'])
+      const same = [...keys].every((k) => String(stored[k] ?? '') === String((payload as Record<string, unknown>)[k] ?? ''))
+      if (same) return { invoice: (await present(orgId, [existing]))[0]!, created: false }
     }
     try {
       await invoices.emit(id, expected, 'InvoiceMirrored', { ...payload, at: Date.now() }, audit)
@@ -869,7 +1031,7 @@ export function createStore(fb: FoldBase) {
       message: input.message ?? (input.status === from ? row.fiscal_message ?? '' : ''),
     }
     const same = row.fiscal_status === next.status && (row.fiscal_system ?? '') === next.system && (row.fiscal_external_id ?? '') === next.external_id && (row.fiscal_message ?? '') === next.message
-    if (same) return toInvoice(row)
+    if (same) return (await getInvoice(orgId, row.id))!
     if (input.status !== from && !FISCAL_NEXT[from].includes(input.status)) {
       throw new StoreError(409, 'invalid_fiscal_transition', `Fiscal state cannot go from ${from} to ${input.status}`)
     }
@@ -878,5 +1040,5 @@ export function createStore(fb: FoldBase) {
     return (await getInvoice(orgId, row.id))!
   }
 
-  return { listInvoices, getInvoice, createInvoice, updateInvoice, finalizeInvoice, recordPayment, voidInvoice, listTransactions, mirrorInvoice, setFiscal, setExternalNumber, getNumbering, setNumbering, clearNumbering }
+  return { listInvoices, getInvoice, createInvoice, updateInvoice, finalizeInvoice, recordPayment, voidInvoice, listTransactions, mirrorInvoice, setFiscal, setExternalNumber, clearExternalNumber, getNumbering, setNumbering, clearNumbering }
 }

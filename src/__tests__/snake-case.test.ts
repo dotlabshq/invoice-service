@@ -79,8 +79,8 @@ describe('every event type folds the same in either spelling', () => {
     await append(b, 0, 'InvoiceDrafted', NEW_DRAFT())
     await append(b, 1, 'InvoiceFinalized', { number: 2, lines: NEW_LINES, subtotal_cents: 9800, total_cents: 9800, issued_at: 10, due_at: 20, at: 10 })
     const ra = await get(a), rb = await get(b)
-    expect(ra).toMatchObject({ number: 1, status: 'finalized', issued_at: 10, due_at: 20, total_cents: 9800 })
-    expect(view({ ...ra, number: 0, number_text: '' })).toEqual(view({ ...rb, number: 0, number_text: '' }))
+    expect(ra).toMatchObject({ number: 1, status: 'finalized', document_date: '1970-01-01', due_date: '1970-01-01', total_cents: 9800 })
+    expect(view({ ...ra, number: 0, number_text: '', display_number: '' })).toEqual(view({ ...rb, number: 0, number_text: '', display_number: '' }))
   })
 
   it('PaymentRecorded and InvoiceVoided: the running total and the status', async () => {
@@ -118,7 +118,7 @@ describe('the service carries on from an old-shaped invoice', () => {
     expect(fin.status).toBe(200)
     const stored = (await raw().readStream(id) as unknown as Array<{ type: string; payload: Record<string, any> }>).at(-1)!
     expect(stored.type).toBe('InvoiceFinalized')
-    expect(Object.keys(stored.payload).sort()).toEqual(['at', 'due_at', 'external_number', 'issued_at', 'lines', 'number', 'number_text', 'series_key', 'subtotal_cents', 'total_cents'])
+    expect(Object.keys(stored.payload).sort()).toEqual(['at', 'document_date', 'external_number', 'lines', 'number', 'number_text', 'series_key', 'subtotal_cents', 'total_cents'])
     expect(JSON.parse(stored.payload['lines'])).toEqual(JSON.parse(NEW_LINES))
     const paid = await app.post(`/invoices/${id}/payments`, { amount_cents: 9800, method: 'bank' })
     expect(paid.status).toBe(200)
@@ -162,8 +162,8 @@ describe('the wire is snake_case', () => {
     const inv = (await json<{ invoice: Record<string, any> }>(made)).invoice
     expect(inv).toMatchObject({ customer_id: 'cus_1', subtotal_cents: 500 })
     expect(inv.lines[0]).toEqual({ description: 'x', quantity: 2, unit_price_cents: 250, amount_cents: 500, product_id: 'p' })
-    expect((await app.post(`/api/invoices/${inv.id}/finalize`, { issuedAt: 7, dueAt: 9 })).status).toBe(200)
-    expect(await get(inv.id)).toMatchObject({ issued_at: 7, due_at: 9 })
+    expect((await app.post(`/api/invoices/${inv.id}/finalize`, { issuedAt: Date.UTC(2026, 0, 7), dueAt: Date.UTC(2026, 1, 9) })).status).toBe(200)
+    expect(await get(inv.id)).toMatchObject({ document_date: '2026-01-07', due_date: '2026-02-09' })
     const paid = await app.post(`/api/invoices/${inv.id}/payments`, { amountCents: 500, method: 'stripe', reference: 'pi_1' })
     expect((await json<{ invoice: Record<string, any> }>(paid)).invoice).toMatchObject({ status: 'paid', amount_paid_cents: 500 })
     expect((await app.patch(`/api/invoices/${inv.id}`, { customerId: 'cus_1' })).status).toBe(409)

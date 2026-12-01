@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: invoice-service
-  version: "1.2"
+  version: "2.0"
   description: |
     Accounts receivable: what an organization has billed, and what has been paid
     against it.
@@ -44,22 +44,23 @@ info:
     `payment_status` is derived: `unpaid`, `partially_paid`, `paid`, or `not_due`
     for a draft and a void invoice.
 
-    **Numbers (1.2.0).** An organization may set a numbering series
-    (`PUT /settings/numbering`, `invoice.configure`): a prefix of 3 uppercase
-    letters or digits, the issue year (as the calendar of `time_zone` has the issue
-    date, UTC when none is set), then a counter zero-padded to `digits` —
-    `BSF2026000000148` for prefix BSF, 9 digits. `yearly` restarts the counter each
-    calendar year; `next` continues an existing series. Without a series invoices
-    are numbered 1, 2, 3. `number` is the counter, `number_text` the number as
-    printed. A finalized invoice is never renumbered. Numbers are gap-free and
-    race-free: two finalizes at once never share one and a failed finalize does not
-    burn one. An invoice may carry an `external_number` (another system's, up to 64
-    characters, unique among the organization's non-void invoices): then it IS the
-    invoice's number and the series does not advance.
+    **Dates (2.0).** Business dates are calendar days `YYYY-MM-DD`, no time, no time zone: `document_date` (the
+    invoice date, and the date of a payment), `due_date`, `paid_date` (derived: the day of the payment that settled
+    it) and `void_date`. Every period, number and list window follows them; `created_at` and `updated_at` are audit.
+    A `document_date` or `void_date` not given is today in UTC; a future one is refused (`400`). Lists take `from`
+    and `to` (both included) and answer newest first by (`document_date`, `created_at`, `id`); drafts have no date,
+    come first, and are left out by `from` / `to`. For this release the old epoch-millisecond inputs (`issued_at`,
+    `due_at`, and on the mirror `paid_at`, `voided_at`) are read as their UTC day, never together with the new name.
 
-    **The number of an issued invoice (1.2.1).** One finalized or paid without an
-    `external_number` gets it once through `PUT /invoices/{ref}/external-number`
-    (`invoice.fiscal_update`); `number` and `number_text` stay as issued.
+    **Numbers.** Every local invoice takes an **internal number** at finalize (`number`, `number_text`), from the
+    organization's series (`PUT /settings/numbering`, `invoice.configure`: a prefix of 3 uppercase letters or digits,
+    the year of `document_date`, a counter zero-padded to `digits`; `yearly` restarts the counter each calendar year;
+    `next` continues an existing series) or 1, 2, 3 without one. It never changes, is gap-free and race-free, and
+    rises together with the date: a finalize dated before the latest numbered invoice of the same series is
+    `409 date_before_series`. An **external number** (another system's, up to 64 characters) is kept beside it,
+    unique among the invoices that hold one (void ones included), and can be set, changed and cleared on an issued
+    invoice with `invoice.fiscal_update`. `display_number` is the external number if there is one, else
+    `number_text`. Mirrors have no internal number.
 
     **Fiscal state (1.1.0).** `fiscal` says where an invoice stands with a tax
     system. It changes only through `PUT /invoices/{ref}/fiscal`, which needs
@@ -114,18 +115,20 @@ paths:
       summary: List invoices
       description: |
         Needs `invoice.read`. Every row carries `payment_status`. Filters combine with AND;
-        a value that names nothing is `400`.
+        a value that names nothing is `400`. Newest first by (`document_date`, `created_at`, `id`), drafts before.
       parameters:
+        - { $ref: "#/components/parameters/From" }
+        - { $ref: "#/components/parameters/To" }
         - { name: status, in: query, schema: { $ref: "#/components/schemas/Status" } }
         - name: payment_status
           in: query
           description: One or several, comma-separated.
           schema: { type: string, example: "unpaid,partially_paid" }
-        - { name: overdue, in: query, description: "true: finalized (owed) with a due date in the past", schema: { type: boolean } }
+        - { name: overdue, in: query, description: "true: finalized (owed) with a due date before today (UTC)", schema: { type: boolean } }
         - { name: source, in: query, schema: { $ref: "#/components/schemas/Source" } }
         - { name: fiscal_status, in: query, schema: { $ref: "#/components/schemas/FiscalStatus" } }
         - { name: customer_id, in: query, schema: { type: string } }
-        - { name: external_number, in: query, description: Exact., schema: { type: string } }
+        - { name: external_number, in: query, description: "Exact., schema: { type: string }" }
         - { name: limit, in: query, schema: { type: integer, default: 50, maximum: 500 } }
         - { name: offset, in: query, schema: { type: integer, default: 0 } }
       responses:
@@ -141,7 +144,7 @@ paths:
                     type: array
                     items: { $ref: "#/components/schemas/Invoice" }
         "400": { description: org_required — no X-Org-Id }
-        "403": { description: Not a member of this org, or the action is not allowed (`forbidden`, with `permission`) }
+        "403": { description: "Not a member of this org, or the action is not allowed (`forbidden`, with `permission`)" }
         "502": { description: authz_unavailable — org-service could not be asked; that is never a yes }
     post:
       tags: [invoices]
@@ -161,7 +164,7 @@ paths:
               type: object
               required: [customer_id, currency, lines]
               properties:
-                external_number: { type: string, maxLength: 64, description: Another system's number for this invoice. It keeps it and takes none from the series at finalize. `409 external_number_taken`. }
+                external_number: { type: string, maxLength: 64, description: "Another system's number for this invoice, kept beside the internal number it gets at finalize. `409 external_number_taken`." }
                 customer_id: { type: string }
                 currency: { type: string, minLength: 3, maxLength: 3 }
                 lines:
@@ -214,9 +217,7 @@ paths:
                 prefix: { type: string, pattern: "^[A-Z0-9]{3}$" }
                 digits: { type: integer, minimum: 1, maximum: 12 }
                 yearly: { type: boolean }
-                time_zone:
-                  type: string
-                  description: IANA name (`Europe/Istanbul`). The year in the number and the yearly restart follow the issue date there. Kept when omitted; UTC if never set. `400 bad_numbering` for anything else.
+                time_zone: { type: string, deprecated: true, description: Accepted and ignored since 2.0. }
                 next: { type: integer, minimum: 1 }
       responses:
         "200":
@@ -302,19 +303,18 @@ paths:
                 properties:
                   invoice: { $ref: "#/components/schemas/Invoice" }
         "403": { description: forbidden — `invoice.fiscal_update` is missing }
-        "409": { description: not_finalized, or invalid_fiscal_transition }
+        "409": { description: "not_finalized, or invalid_fiscal_transition" }
 
   /invoices/{ref}/external-number:
     parameters:
       - { name: ref, in: path, required: true, schema: { type: string } }
     put:
       tags: [invoices]
-      summary: Record the number another system gave an issued invoice, once
+      summary: Set or change the number another system gave an issued invoice
       description: |
-        Needs `invoice.fiscal_update`. A finalized or paid invoice of source `local` or `manual` that has no
-        `external_number` yet (the e-Arşiv / GİB portal numbers it after it is entered). The same number again answers
-        200 and writes nothing. Only `external_number` changes: `number`, `number_text` and the numbering series stay as
-        issued. A mistaken number is not corrected here: void the invoice and issue it again.
+        Needs `invoice.fiscal_update`. A finalized, paid or void invoice that is not a Stripe mirror (the e-Arşiv / GİB
+        portal numbers it after it is entered). The same number again answers 200 and writes nothing; another one
+        replaces it, and the event keeps the previous value. `number`, `number_text` and the series never change.
       requestBody:
         required: true
         content:
@@ -323,7 +323,7 @@ paths:
               type: object
               required: [external_number]
               properties:
-                external_number: { type: string, minLength: 1, maxLength: 64, description: No leading or trailing spaces. Unique among the organization's non-void invoices. }
+                external_number: { type: string, minLength: 1, maxLength: 64, description: "No leading or trailing spaces. Unique among the invoices that hold one, void ones included." }
       responses:
         "200":
           description: The invoice
@@ -333,10 +333,28 @@ paths:
                 type: object
                 properties:
                   invoice: { $ref: "#/components/schemas/Invoice" }
-        "400": { description: bad_external_number, or an invalid body }
+        "400": { description: "bad_external_number, or an invalid body" }
         "403": { description: forbidden — `invoice.fiscal_update` is missing }
         "404": { description: not_found }
-        "409": { description: "use_update (a draft), void, mirrored (a stripe mirror), external_number_set, external_number_taken, or conflict (retry)" }
+        "409": { description: "use_update (a draft), mirrored (a stripe mirror), external_number_taken, or conflict (retry)" }
+    delete:
+      tags: [invoices]
+      summary: Take the external number off an issued invoice
+      description: |
+        Needs `invoice.fiscal_update`. Frees the number for another invoice (how it moves from a void invoice to the one
+        that replaces it). Nothing to clear answers 200 and writes nothing.
+      responses:
+        "200":
+          description: The invoice
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  invoice: { $ref: "#/components/schemas/Invoice" }
+        "403": { description: forbidden — `invoice.fiscal_update` is missing }
+        "404": { description: not_found }
+        "409": { description: "use_update (a draft), mirrored (a stripe mirror), or conflict (retry)" }
 
   /invoices/{ref}:
     parameters:
@@ -371,7 +389,7 @@ paths:
               type: object
               properties:
                 customer_id: { type: string }
-                external_number: { type: [string, "null"], maxLength: 64, description: Sets, changes or (null) clears the external number of a draft. }
+                external_number: { type: [string, "null"], maxLength: 64, description: "Sets, changes or (null) clears the external number of a draft." }
                 lines:
                   type: array
                   minItems: 1
@@ -386,7 +404,7 @@ paths:
                 properties:
                   invoice: { $ref: "#/components/schemas/Invoice" }
         "404": { description: No such invoice in this org }
-        "409": { description: not_draft, or mirrored }
+        "409": { description: "not_draft, or mirrored" }
 
   /invoices/{ref}/finalize:
     parameters:
@@ -397,18 +415,20 @@ paths:
       description: |
         Needs `invoice.finalize`.
 
-        Gives it the next number in this organization's sequence and freezes it.
-        Numbers are consecutive and per-org, which is what most jurisdictions
-        ask of a sales ledger.
+        Dates it (`document_date`), gives it the next internal number of this organization's series and freezes it.
+        Numbers are consecutive and per-org, which is what most jurisdictions ask of a sales ledger, and they rise
+        with the date.
       requestBody:
         content:
           application/json:
             schema:
               type: object
               properties:
-                issued_at: { type: integer }
-                due_at: { type: integer }
-                external_number: { type: string, maxLength: 64, description: "Another system's number. Then it is the invoice's number and the series does not advance. `409 external_number_set` if the invoice already has another." }
+                document_date: { type: string, format: date, description: "The invoice date; today (UTC) when omitted, never in the future." }
+                due_date: { type: string, format: date }
+                issued_at: { type: integer, deprecated: true, description: "Use `document_date`. Epoch millis, read as its UTC day; not together with it." }
+                due_at: { type: integer, deprecated: true, description: "Use `due_date`. 0 = none; not together with it." }
+                external_number: { type: string, maxLength: 64, description: "Another system's number, kept beside the internal one. `409 external_number_set` if the draft already has another." }
       responses:
         "200":
           description: Finalized
@@ -418,7 +438,8 @@ paths:
                 type: object
                 properties:
                   invoice: { $ref: "#/components/schemas/Invoice" }
-        "409": { description: not_draft, or mirrored }
+        "400": { description: "A date that is not a day or is in the future, or an old and a new name together" }
+        "409": { description: "not_draft, mirrored, date_before_series (with latest_invoice_id, latest_number_text, latest_document_date), external_number_taken, or series_exhausted" }
 
   /invoices/{ref}/payments:
     parameters:
@@ -426,8 +447,10 @@ paths:
     get:
       tags: [invoices]
       summary: What has been paid against this invoice
-      description: Needs `invoice.read`.
+      description: Needs `invoice.read`. Newest first by (`document_date`, `created_at`, `id`).
       parameters:
+        - { $ref: "#/components/parameters/From" }
+        - { $ref: "#/components/parameters/To" }
         - { name: limit, in: query, schema: { type: integer, default: 100, maximum: 1000 } }
         - { name: offset, in: query, schema: { type: integer, default: 0, minimum: 0 }, description: Where the page starts; the previous page's `next_offset`. }
       responses:
@@ -461,6 +484,7 @@ paths:
                 amount_cents: { type: integer, minimum: 1 }
                 method: { type: string }
                 reference: { type: string }
+                document_date: { type: string, format: date, description: "The day of the payment; today (UTC) when omitted, never in the future. The settling payment's is the invoice's `paid_date`." }
                 payment_id:
                   type: string
                   description: |
@@ -476,7 +500,7 @@ paths:
                 type: object
                 properties:
                   invoice: { $ref: "#/components/schemas/Invoice" }
-        "409": { description: not_finalized, or voided }
+        "409": { description: "not_finalized, or voided" }
 
   /invoices/{ref}/void:
     parameters:
@@ -496,6 +520,7 @@ paths:
               type: object
               properties:
                 reason: { type: string }
+                void_date: { type: string, format: date, description: "Today (UTC) when omitted, never in the future." }
       responses:
         "200":
           description: Voided
@@ -505,14 +530,16 @@ paths:
                 type: object
                 properties:
                   invoice: { $ref: "#/components/schemas/Invoice" }
-        "409": { description: not_finalized, already_void, or already_paid }
+        "409": { description: "not_finalized, already_void, or already_paid" }
 
   /transactions:
     get:
       tags: [transactions]
       summary: Money movements in this organization
-      description: Needs `invoice.read`. Every payment recorded here, newest first — the read side billing and ledger consume.
+      description: Needs `invoice.read`. Every payment recorded here, newest first by (`document_date`, `created_at`, `id`) — the read side billing and ledger consume.
       parameters:
+        - { $ref: "#/components/parameters/From" }
+        - { $ref: "#/components/parameters/To" }
         - { name: limit, in: query, schema: { type: integer, default: 50, maximum: 500 } }
         - { name: offset, in: query, schema: { type: integer, default: 0 } }
       responses:
@@ -534,6 +561,10 @@ components:
       type: http
       scheme: bearer
       bearerFormat: JWT
+
+  parameters:
+    From: { name: from, in: query, schema: { type: string, format: date }, description: Only documents dated this day or later (`document_date`). }
+    To: { name: to, in: query, schema: { type: string, format: date }, description: Only documents dated this day or earlier. `from` after `to` is `400`. }
 
   schemas:
     Status:
@@ -571,7 +602,7 @@ components:
 
     MirrorInput:
       type: object
-      required: [source, external_ref, customer_id, currency, lines, subtotal_cents, tax_cents, total_cents, status, issued_at, provider_updated_at]
+      required: [source, external_ref, customer_id, currency, lines, subtotal_cents, tax_cents, total_cents, status, document_date, provider_updated_at]
       properties:
         source: { type: string, enum: [stripe, manual] }
         external_ref: { $ref: "#/components/schemas/ExternalRef" }
@@ -592,10 +623,14 @@ components:
         tax_cents: { type: integer }
         total_cents: { type: integer }
         status: { type: string, enum: [finalized, paid, void] }
-        issued_at: { type: integer }
-        due_at: { type: integer }
-        paid_at: { type: integer }
-        voided_at: { type: integer }
+        document_date: { type: string, format: date, description: Required unless the deprecated `issued_at` is sent. }
+        due_date: { type: string, format: date }
+        paid_date: { type: string, format: date }
+        void_date: { type: string, format: date }
+        issued_at: { type: integer, deprecated: true }
+        due_at: { type: integer, deprecated: true }
+        paid_at: { type: integer, deprecated: true }
+        voided_at: { type: integer, deprecated: true }
         provider_updated_at: { type: integer, description: The provider's own "updated" time; an older document is ignored. }
         metadata: { $ref: "#/components/schemas/Metadata" }
 
@@ -623,11 +658,12 @@ components:
         short_id: { type: string }
         number:
           type: [integer, "null"]
-          description: The series' counter. Null until finalized, and null when the number is the external one. Consecutive within a series.
+          description: The internal number's counter. Null until finalized and for a mirror. Consecutive within a series. (Null too on invoices finalized with an external number before 2.0.)
         number_text:
           type: [string, "null"]
-          description: The number as printed (`BSF2026000000148`, `7`, or the external number). Null until finalized.
+          description: The internal number as printed (`BSF2026000000148`, `7`). Null until finalized and for a mirror.
         external_number: { type: [string, "null"], maxLength: 64 }
+        display_number: { type: [string, "null"], readOnly: true, description: "`external_number` if there is one, else `number_text`." }
         status: { $ref: "#/components/schemas/Status" }
         customer_id: { type: string }
         customer_name:
@@ -641,13 +677,16 @@ components:
               - { $ref: "#/components/schemas/LineInput" }
               - type: object
                 properties:
-                  amount_cents: { type: integer, description: quantity × unit_price_cents, rounded to cents. }
+                  amount_cents: { type: integer, description: "quantity × unit_price_cents, rounded to cents." }
         subtotal_cents: { type: integer }
         total_cents: { type: integer }
         amount_paid_cents: { type: integer }
         balance_cents: { type: integer }
-        issued_at: { type: [integer, "null"] }
-        due_at: { type: [integer, "null"] }
+        document_date: { type: [string, "null"], format: date, description: Null while a draft. }
+        due_date: { type: [string, "null"], format: date }
+        paid_date: { type: [string, "null"], format: date, readOnly: true }
+        void_date: { type: [string, "null"], format: date }
+        void_reason: { type: [string, "null"] }
         created_at: { type: integer }
         updated_at: { type: integer }
         source: { $ref: "#/components/schemas/Source" }
@@ -677,7 +716,8 @@ components:
               currency: { type: string }
               method: { type: [string, "null"] }
               reference: { type: [string, "null"] }
-              paid_at: { type: integer }
+              document_date: { type: string, format: date }
+              created_at: { type: integer }
 
     Numbering:
       type: object
@@ -685,9 +725,8 @@ components:
         prefix: { type: string }
         digits: { type: integer }
         yearly: { type: boolean }
-        time_zone: { type: string, description: IANA name; `UTC` when none is set. }
         next: { type: integer, description: The counter the next invoice finalized now would get. }
-        next_text: { type: string, description: What it would read, for the current year. }
+        next_text: { type: string, description: "What it would read, for the current year." }
         updated_at: { type: integer }
 
     Transaction:
@@ -705,6 +744,7 @@ components:
         method: { type: [string, "null"] }
         reference: { type: [string, "null"] }
         payment_id: { type: [string, "null"] }
+        document_date: { type: string, format: date, description: The day of the payment. }
         created_at: { type: integer }
 
     ServiceManifest:

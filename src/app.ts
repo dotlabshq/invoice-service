@@ -28,7 +28,7 @@ export async function registerDefinitions(fb: FoldBase): Promise<void> {
 const onError = (err: Error, c: Context) => {
   if (err instanceof StoreError) {
     const source = (err as { source?: string }).source // a refusal of a mirror names where the document is from
-    return c.json({ error: err.code, message: err.message, ...(source ? { source } : {}) }, err.status as never)
+    return c.json({ error: err.code, message: err.message, ...(source ? { source } : {}), ...err.details }, err.status as never)
   }
   const status = (err as { status?: number }).status
   if (typeof status === 'number' && status >= 400 && status < 600) {
@@ -68,10 +68,10 @@ export function createApp(fb: FoldBase, orgBaseUrl: string, customersBaseUrl: st
       serviceManifest({
         name: 'invoice',
         version: VERSION,
-        // Moves only when the HTTP surface breaks callers, not every release.
-        api_version: '1.0',
+        // Moves only when the HTTP surface breaks callers, not every release. 2.0: answers renamed their date fields.
+        api_version: '2.0',
         openapi_url: '/openapi.yaml',
-        capabilities: ['invoices', 'numbering', 'payments', 'transactions', 'org-scoped', 'permissions', 'mirror', 'external-refs', 'payment-status', 'fiscal-state', 'set-external-number'],
+        capabilities: ['invoices', 'numbering', 'payments', 'transactions', 'org-scoped', 'permissions', 'mirror', 'external-refs', 'payment-status', 'fiscal-state', 'set-external-number', 'clear-external-number', 'document-dates'],
       }),
     )
 

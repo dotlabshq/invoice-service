@@ -13,7 +13,10 @@ import { defineAggregate } from '@baseworks/foldbase'
  * amounts, subtotal/total, the running amount-paid, the per-org invoice number,
  * and the resulting status — is computed by the STORE before emit and carried as
  * absolute values in the event, so the projection is a plain upsert (no
- * accumulation). `lines` is a serialized JSON array. Timestamps are epoch millis.
+ * accumulation). `lines` is a serialized JSON array. Timestamps (`at`, `created_at`) are epoch millis; business dates
+ * (`document_date`, `due_date`, `paid_date`, `void_date`, since 2.0) are calendar days `YYYY-MM-DD` (workspace ADR 0010).
+ * Events written before 2.0 say `issued_at`, `due_at`, `paid_at`, `voided_at` in epoch millis; they stay in the log and
+ * the service reads them as UTC days.
  * A FINALIZED invoice is immutable: only PaymentRecorded / InvoiceVoided follow.
  *
  * Payload fields are snake_case (0.3.0). Events written before are camelCase
@@ -60,10 +63,13 @@ export const InvoiceEvents = defineAggregate('invoice', {
     lines: z.string(),
     subtotal_cents: z.number().int(),
     total_cents: z.number().int(),
-    issued_at: z.number().int(),
-    due_at: z.number().int(), // 0 = no due date
-    // 1.2.0. `number` is the counter of the series (0 when the number is the external one); `number_text` is the number as
-    // printed (`BSF2026000000148`, `7`, or the external number); `series_key` says which counter `number` belongs to.
+    document_date: z.string().optional(), // 2.0: the invoice date, `YYYY-MM-DD`
+    due_date: z.string().optional(), // 2.0: absent = no due date
+    issued_at: z.number().int().optional(), // before 2.0, epoch millis
+    due_at: z.number().int().optional(), // before 2.0; 0 = no due date
+    // 1.2.0. `number` is the counter of the series; `number_text` is it as printed (`BSF2026000000148`, `7`); `series_key`
+    // says which counter `number` belongs to. Between 1.2.0 and 2.0 an invoice given an external number at finalize took
+    // none: `number` 0 and `number_text` the external number. Those stay as they are.
     number_text: z.string().optional(),
     series_key: z.string().optional(),
     external_number: z.string().optional(),
@@ -79,16 +85,25 @@ export const InvoiceEvents = defineAggregate('invoice', {
     method: z.string(),
     reference: z.string(),
     payment_id: z.string().optional(), // 1.1.0: the pay record this settles; the idempotency key when present
+    document_date: z.string().optional(), // 2.0: the day of the payment
+    paid_date: z.string().optional(), // 2.0: present when `status` is `paid`: the day of the payment that settled it
     at: z.number().int(),
   }),
   InvoiceVoided: z.object({
     reason: z.string(),
+    void_date: z.string().optional(), // 2.0; before it, the day of `at`
     at: z.number().int(),
   }),
-  // 1.2.1. The number another system gave an invoice that was already issued (the e-Arşiv / GİB portal's), set once.
-  // `number`, `number_text` and the series are not touched.
+  // 1.2.1. The number another system gave an invoice that was already issued (the e-Arşiv / GİB portal's); since 2.0 it
+  // can be changed. `number`, `number_text` and the series are not touched.
   InvoiceExternalNumberSet: z.object({
     external_number: z.string().min(1),
+    previous: z.string().optional(), // 2.0: what it was ('' = none)
+    at: z.number().int(),
+  }),
+  // 2.0. The external number taken off an issued invoice (a number is moved by clearing it first).
+  InvoiceExternalNumberCleared: z.object({
+    previous: z.string().min(1),
     at: z.number().int(),
   }),
   // 1.1.0. The provider's document, whole (absolute values like every event here), by (system, external id): the
@@ -106,10 +121,14 @@ export const InvoiceEvents = defineAggregate('invoice', {
     total_cents: z.number().int(),
     amount_paid_cents: z.number().int(), // from the payment entries, not from the provider
     status: InvoiceStatus,
-    issued_at: z.number().int(),
-    due_at: z.number().int(), // 0 = none
-    paid_at: z.number().int(), // 0 = none
-    voided_at: z.number().int(), // 0 = none
+    document_date: z.string().optional(), // 2.0; the four days are absent when there is none
+    due_date: z.string().optional(),
+    paid_date: z.string().optional(),
+    void_date: z.string().optional(),
+    issued_at: z.number().int().optional(), // the four before 2.0, epoch millis, 0 = none
+    due_at: z.number().int().optional(),
+    paid_at: z.number().int().optional(),
+    voided_at: z.number().int().optional(),
     provider_updated_at: z.number().int(),
     metadata: z.string(),
     short_id: z.string().min(1),
@@ -138,7 +157,7 @@ export const NumberingEvents = defineAggregate('numbering', {
     yearly: z.boolean(),
     next: z.number().int(), // the counter `next_key` starts from
     next_key: z.string(), // the series key `next` applies to (prefix + year when yearly)
-    time_zone: z.string().optional(), // IANA name; absent = UTC. The year in the number and the yearly reset follow it
+    time_zone: z.string().optional(), // before 2.0; read by nothing now: the year is the `document_date`'s
     at: z.number().int(),
   }),
   NumberingCleared: z.object({ at: z.number().int() }),
@@ -176,6 +195,7 @@ export const TransactionEvents = defineAggregate('transaction', {
     method: z.string(),
     reference: z.string(),
     payment_id: z.string().optional(), // 1.1.0
+    document_date: z.string().optional(), // 2.0: the day of the payment; before it, the day of `at`
     at: z.number().int(),
   }),
 })

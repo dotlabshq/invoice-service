@@ -37,7 +37,7 @@ const draft = await invoices.create({
 })
 
 // 2. finalize — assigns a per-org number, freezes lines + totals
-const final = await invoices.finalize(draft.id, { due_at: Date.parse('2026-08-01') })
+const final = await invoices.finalize(draft.id, { document_date: '2026-07-01', due_date: '2026-08-01' })   // days; document_date defaults to today (UTC)
 
 // 3. record payments — balance can't go below zero (overpayment is rejected)
 await invoices.recordPayment(final.id, { amount_cents: 100000, method: 'bank', reference: 'TXN-1' })
@@ -66,7 +66,7 @@ const inv = await invoices.get(id)   // inv.payment_status, inv.source, inv.exte
 
 // a provider's document, whole: creates or replaces by external_ref (system + id); `created`, `stale`
 await invoices.mirror({ source: 'stripe', external_ref: { system: 'stripe', id: 'in_…', number, url, pdf_url, account_id, livemode },
-  customer_id, currency, lines, subtotal_cents, tax_cents, total_cents, status: 'finalized', issued_at, provider_updated_at })
+  customer_id, currency, lines, subtotal_cents, tax_cents, total_cents, status: 'finalized', document_date, provider_updated_at })
 
 await invoices.recordPayment(id, { amount_cents: 990, payment_id: 'pay_…' })     // the same payment_id twice records it once
 await invoices.setFiscal(id, { status: 'submitted', system: 'gib', external_id })  // needs invoice.fiscal_update
@@ -76,33 +76,40 @@ The CLI lists with `--payment-status unpaid,partially_paid`, `--overdue`, `--sou
 a PAYMENT column. A mirror (`source: stripe | manual`) is read-only except through `mirror`: `update`, `finalize` and `void`
 throw `InvoiceError` `409 mirrored`.
 
-### 1.2.0: numbering series and external numbers
+## Upgrading to 2.0
+
+The full list of renamed fields and changed rules is in the [service README](../../README.md#upgrading-to-20). For a caller:
+
+- Read `document_date`, `due_date`, `paid_date`, `void_date` (`YYYY-MM-DD` strings, typed `DocumentDate` from
+  `@baseworks/core`); `issued_at`, `due_at`, `issuedAt`, `dueAt` and `payments[].paid_at` are gone from answers.
+- Send days. `issued_at` / `due_at` (finalize) and `issued_at` / `due_at` / `paid_at` / `voided_at` (mirror) are still
+  accepted for this release, never together with the new names; `time_zone` is accepted and ignored.
+- `number` is now set on every local invoice, also with an external number: print `display_number`.
+- `finalize` can refuse with `409 date_before_series`; an external number can be changed, cleared, and is unique even
+  against void invoices.
+- Needs **invoice-service 2.0** and `@baseworks/core` ^0.6.0.
 
 ```ts
+await invoices.finalize(id, { document_date: '2026-07-01', due_date: '2026-08-01', external_number: 'GIB2026000000001' })
+await invoices.recordPayment(id, { amount_cents: 990, document_date: '2026-07-10' })
+await invoices.void(id, 'issued in error', { void_date: '2026-07-11' })
+await invoices.list({ from: '2026-07-01', to: '2026-07-31' })       // by document_date; newest first
+await invoices.transactions({ from: '2026-07-01' })
+
+await invoices.setExternalNumber(id, 'GIB2026000000002')            // set or change; needs invoice.fiscal_update
+await invoices.clearExternalNumber(id)                              // frees it
+
 await invoices.getNumbering()   // null (plain 1, 2, 3) or { prefix, digits, yearly, next, next_text, updated_at }
-await invoices.setNumbering({ prefix: 'BSF', digits: 9, yearly: true, next: 148, time_zone: 'Europe/Istanbul' })   // needs invoice.configure; never renumbers
-// time_zone: the year in the number and the yearly restart follow the issue date there (UTC when never set; kept when omitted)
+await invoices.setNumbering({ prefix: 'BSF', digits: 9, yearly: true, next: 148 })   // needs invoice.configure; never renumbers
 await invoices.clearNumbering()
-
-await invoices.create({ customer_id, currency, lines, external_number: 'PORTAL-77' })   // another system's number
-await invoices.finalize(id, { external_number: 'PORTAL-77' })   // it becomes the number; the series does not advance
-await invoices.list({ external_number: 'PORTAL-77' })           // exact
-// invoice.number (the counter), invoice.number_text ('BSF2026000000148'), invoice.external_number
+// invoice.number / number_text (internal), invoice.external_number, invoice.display_number
 ```
 
-CLI: `invoices numbering`, `invoices numbering set --prefix BSF --digits 9 --yearly --time-zone Europe/Istanbul --next 148`, `invoices numbering clear`;
-`invoices create|finalize --number <external>`; `invoices --external-number <n>`; the NO column shows the printed number.
-
-### 1.2.1: the number of an invoice already issued
-
-```ts
-// once, on a finalized or paid invoice (the e-Arşiv / GİB portal's number); needs invoice.fiscal_update
-await invoices.setExternalNumber(id, 'GIB2026000000001')
-```
-
-CLI: `invoices set-external-number <ref> <number>`. A draft is `409 use_update`, a void invoice `409 void`, a Stripe mirror
-`409 mirrored`, another number `409 external_number_set`; the same one changes nothing. A wrong number is not corrected:
-void and re-issue. Needs **invoice-service 1.2.1**.
+CLI: `invoices --from <date> --to <date>`; `invoices finalize <ref> --date <date> --due <date> --number <external>`;
+`invoices pay <ref> --amount 9.90 --date <date>`; `invoices void <ref> --date <date>`; `invoices payments [<ref>] --from <date>`;
+`invoices set-external-number <ref> <number>`; `invoices clear-external-number <ref>`;
+`invoices numbering set --prefix BSF --digits 9 --yearly --next 148`, `invoices numbering clear`. The NO column shows
+`display_number`, DATE the `document_date`.
 
 ### Deprecated names
 
@@ -112,10 +119,10 @@ still builds and runs: **every old name is kept as a deprecated alias** and goes
 | | Old | Now |
 |---|---|---|
 | options | `baseUrl`, `orgId` | `base_url`, `org_id` |
-| invoice | `shortId`, `customerId`, `customerName`, `subtotalCents`, `totalCents`, `amountPaidCents`, `balanceCents`, `issuedAt`, `dueAt`, `createdAt`, `updatedAt` | `short_id`, `customer_id`, `customer_name`, `subtotal_cents`, `total_cents`, `amount_paid_cents`, `balance_cents`, `issued_at`, `due_at`, `created_at`, `updated_at` |
+| invoice | `shortId`, `customerId`, `customerName`, `subtotalCents`, `totalCents`, `amountPaidCents`, `balanceCents`, `createdAt`, `updatedAt` | `short_id`, `customer_id`, `customer_name`, `subtotal_cents`, `total_cents`, `amount_paid_cents`, `balance_cents`, `created_at`, `updated_at` |
 | line | `unitPriceCents`, `amountCents`, `productId` | `unit_price_cents`, `amount_cents`, `product_id` |
 | transaction | `invoiceId`, `invoiceNumber`, `customerId`, `customerName`, `amountCents`, `createdAt` | `invoice_id`, `invoice_number`, `customer_id`, `customer_name`, `amount_cents`, `created_at` |
-| inputs | `customerId`, `unitPriceCents`, `productId`, `issuedAt`, `dueAt`, `amountCents` | `customer_id`, `unit_price_cents`, `product_id`, `issued_at`, `due_at`, `amount_cents` |
+| inputs | `customerId`, `unitPriceCents`, `productId`, `issuedAt`, `dueAt`, `amountCents` | `customer_id`, `unit_price_cents`, `product_id`, `issued_at`, `due_at` (themselves deprecated, see 2.0), `amount_cents` |
 
 On **answers** the old names are readable properties (`invoice.totalCents`) but not data: they are non-enumerable getters of
 the snake_case field, so `JSON.stringify`, spreading and `toEqual` see the snake_case object only. On **inputs** the old names
@@ -132,7 +139,7 @@ import { buildInvoiceCommand } from '@baseworks/invoice/cli'
 
 program.addCommand(buildInvoiceCommand({ http, cliName: 'dtab' }))
 // the CLI reads and sends the service's snake_case, so it needs invoice-service 0.3.0
-// dtab invoices | inv   list (--status) · create · get · update · finalize · pay · void
+// dtab invoices | inv   list (--status, --from, --to) · create · get · update · finalize · pay · void · set/clear-external-number
 //   dtab invoices create --customer <ref> --currency USD --line "Consulting|10|150.00"
 //   dtab invoices pay <ref> --amount 150.00 --method bank
 //   dtab invoices payments [<ref>]   (the transaction ledger)
@@ -149,7 +156,7 @@ optional peer.
 | `invoice_list`, `invoice_get`, `invoice_transactions` | read | `invoice.read` |
 | `invoice_create`, `invoice_update` (drafts only) | write | `invoice.write` |
 | `invoice_finalize` (irreversible) | write | `invoice.finalize` |
-| `invoice_set_external_number` (one-time) | write | `invoice.fiscal_update` |
+| `invoice_set_external_number` (set or change), `invoice_clear_external_number` | write | `invoice.fiscal_update` |
 | `invoice_numbering` | read | `invoice.read` |
 | `invoice_configure_numbering` | write | `invoice.configure` |
 | `invoice_record_payment` | write | `invoice.record_payment` |
@@ -157,7 +164,7 @@ optional peer.
 
 The list tools are paged: `limit` (default 100, max 500) and `cursor` in, `next` out (null when there is nothing more). `offset` is still accepted for one release (not together with `cursor`).
 
-`invoice_create` and `invoice_finalize` take `external_number`; `invoice_list` takes the same filters as the client (`external_number` too); `invoice_record_payment` takes `payment_id`. There is no tool for the mirror upsert or the fiscal state: those are for services and for the tax-system extension. `invoice_set_external_number` takes the fiscal permission, as that is fiscal identity.
+`invoice_create` and `invoice_finalize` take `external_number`; `invoice_list` takes the same filters as the client (`external_number` too); `invoice_record_payment` takes `payment_id` and `document_date`; `invoice_void` takes `void_date`; `invoice_list` and `invoice_transactions` take `from` / `to`. There is no tool for the mirror upsert or the fiscal state: those are for services and for the tax-system extension. The external-number tools take the fiscal permission, as that is fiscal identity.
 
 A tool is a thin wrapper over the same client, so it can never do what the API would refuse, and `permission` is the name
 the service registered with org-service, used to hide a tool from somebody who may not use it. Money is integer cents; a

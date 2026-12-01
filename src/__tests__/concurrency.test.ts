@@ -104,7 +104,7 @@ describe('a competing write at the worst moment', () => {
     const doc = (at: number) => ({
       source: 'stripe', external_ref: { system: 'stripe', id: 'in_c' }, customer_id: 'cus_1', currency: 'EUR',
       lines: [{ description: 'x', quantity: 1, unit_price_cents: 1000, amount_cents: 1000 }], subtotal_cents: 1000, tax_cents: 0, total_cents: 1000,
-      status: 'finalized', issued_at: 1, provider_updated_at: at,
+      status: 'finalized', document_date: '2026-01-05', provider_updated_at: at,
     })
     const id = (await call('PUT', '/invoices/mirror', doc(1))).body.invoice.id as string
     hook = { stream: id, run: () => call('POST', `/invoices/${id}/payments`, { amount_cents: 400, payment_id: 'pay_m' }) }

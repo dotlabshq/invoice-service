@@ -58,7 +58,7 @@ const KINDS: Kind[] = [
 /** The write routes, each with what it needs to exist before it is called. */
 const MIRROR = {
   source: 'stripe', external_ref: { system: 'stripe', id: 'in_1' }, customer_id: 'cus_1', currency: 'EUR', lines: [{ description: 'x', quantity: 1, unit_price_cents: 100, amount_cents: 100 }],
-  subtotal_cents: 100, tax_cents: 0, total_cents: 100, status: 'finalized', issued_at: 1, provider_updated_at: 5,
+  subtotal_cents: 100, tax_cents: 0, total_cents: 100, status: 'finalized', document_date: '2026-01-05', provider_updated_at: 5,
 }
 const ROUTES: Array<{ name: string; setup: 'none' | 'draft' | 'finalized'; run: (token: string, ref: string) => Promise<Response>; ok: number }> = [
   { name: 'POST /invoices', setup: 'none', ok: 201, run: (t) => call('POST', '/api/invoices', t, { customer_id: 'cus_1', currency: 'EUR', lines: LINES }) },

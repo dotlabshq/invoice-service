@@ -4,6 +4,8 @@ import { zValidator } from '@hono/zod-validator'
 import { z } from 'zod'
 import { createCustomersClient, CustomersError } from '@baseworks/customers'
 import { FISCAL_STATUSES, INVOICE_SOURCES } from '@baseworks/invoice/events'
+import { documentDate } from '@baseworks/core'
+import { documentDateFromMs, parseDocumentDate } from '@baseworks/core/document-date'
 import { requireOrg } from '@baseworks/org/hono'
 import { auditOf, requireAuth } from '../lib/auth.js'
 import { permit, type OrgAccess } from '../lib/org.js'
@@ -34,11 +36,21 @@ const UpdateSchema = z.object({
   external_number: z.string().min(1).max(64).nullable().optional(),
 }).refine((d) => d.customer_id !== undefined || d.lines !== undefined || d.metadata !== undefined || d.external_number !== undefined, { message: 'Provide customer_id, lines, metadata and/or external_number' })
 
-const FinalizeSchema = z.object({ issued_at: z.number().int().optional(), due_at: z.number().int().optional(), external_number: z.string().min(1).max(64).optional() })
+// A day that is not the document date (`due_date` may be in the future). Core says what a day is.
+const day = () => z.string().refine((v) => { try { parseDocumentDate(v); return true } catch { return false } }, { message: 'not a calendar day YYYY-MM-DD' })
+
+// `issued_at` / `due_at` (epoch millis) are the names before 2.0, accepted for this release.
+const FinalizeSchema = z.object({
+  document_date: documentDate(z),
+  due_date: day().optional(),
+  issued_at: z.number().int().optional(),
+  due_at: z.number().int().optional(),
+  external_number: z.string().min(1).max(64).optional(),
+})
 const ExternalNumberSchema = z.object({ external_number: z.string().min(1).max(64) })
-const NumberingSchema = z.object({ prefix: z.string(), digits: z.number().int(), yearly: z.boolean(), next: z.number().int().optional(), time_zone: z.string().min(1).max(64).optional() })
-const PaymentSchema = z.object({ amount_cents: z.number().int().positive(), method: z.string().optional(), reference: z.string().optional(), payment_id: z.string().min(1).max(200).optional() })
-const VoidSchema = z.object({ reason: z.string().optional() })
+const NumberingSchema = z.object({ prefix: z.string(), digits: z.number().int(), yearly: z.boolean(), next: z.number().int().optional(), time_zone: z.unknown().optional() /* before 2.0: accepted, ignored */ })
+const PaymentSchema = z.object({ amount_cents: z.number().int().positive(), method: z.string().optional(), reference: z.string().optional(), payment_id: z.string().min(1).max(200).optional(), document_date: documentDate(z) })
+const VoidSchema = z.object({ reason: z.string().optional(), void_date: documentDate(z) })
 
 const ExternalRefSchema = z.object({
   system: z.string().min(1).max(60),
@@ -62,7 +74,12 @@ const MirrorSchema = z.object({
   tax_cents: z.number().int(),
   total_cents: z.number().int(),
   status: z.enum(['finalized', 'paid', 'void']),
-  issued_at: z.number().int(),
+  document_date: documentDate(z),
+  due_date: day().optional(),
+  paid_date: day().optional(),
+  void_date: day().optional(),
+  // the names before 2.0 (epoch millis), accepted for this release
+  issued_at: z.number().int().optional(),
   due_at: z.number().int().optional(),
   paid_at: z.number().int().optional(),
   voided_at: z.number().int().optional(),
@@ -101,8 +118,34 @@ function renamed(body: unknown): unknown {
 }
 const body = <T extends z.ZodTypeAny>(schema: T) => zValidator('json', z.preprocess(renamed, schema) as unknown as T)
 
+/**
+ * The date inputs of before 2.0 (epoch millis), turned into days: the UTC day of the instant; 0 meant none. The old name
+ * and the new one are never accepted together.
+ */
+function days<T extends object>(input: T, names: Record<string, string>): T {
+  const out = { ...input } as Record<string, unknown>
+  for (const [old, now] of Object.entries(names)) {
+    const ms = out[old] as number | undefined
+    delete out[old]
+    if (ms === undefined) continue
+    if (out[now] !== undefined) throw new StoreError(400, 'bad_request', `Send ${now} or ${old} (deprecated), not both`)
+    if (ms !== 0) out[now] = documentDateFromMs(ms)
+  }
+  return out as T
+}
+const OLD_FINALIZE = { issued_at: 'document_date', due_at: 'due_date' }
+const OLD_MIRROR = { ...OLD_FINALIZE, paid_at: 'paid_date', voided_at: 'void_date' }
+
+/** The list window, as asked: the store refuses what is not a day, and `from` after `to`. */
+const rangeOf = (query: (name: string) => string | undefined) => {
+  const from = query('from')
+  const to = query('to')
+  return { ...(from !== undefined ? { from } : {}), ...(to !== undefined ? { to } : {}) }
+}
+
 function fail(err: unknown): never {
-  if (err instanceof StoreError) throw err
+  // a refusal (a store's, or core's about a date) keeps its status and code
+  if (err instanceof StoreError || typeof (err as { status?: unknown }).status === 'number') throw err
   throw new StoreError(500, 'internal', (err as Error).message)
 }
 
@@ -161,6 +204,7 @@ export function invoicesRouter(store: Store, orgBaseUrl: string, org: OrgAccess,
     const page = pageOf(
       await store.listInvoices(orgOf(c), {
         limit: limit + 1, offset,
+        ...rangeOf((n) => c.req.query(n)),
         ...(status ? { status } : {}),
         ...(payment_status.length ? { payment_status: payment_status as never } : {}),
         ...(overdue === 'true' ? { overdue: true } : {}),
@@ -177,8 +221,10 @@ export function invoicesRouter(store: Store, orgBaseUrl: string, org: OrgAccess,
   // The organization's numbering series (1.2.0): `{ prefix, digits, yearly, next }`, null while it has none and numbers
   // 1, 2, 3. Changing it never renumbers anything finalized.
   app.get('/settings/numbering', permit(org, 'invoice.read'), async (c) => c.json({ numbering: await store.getNumbering(orgOf(c)) }))
-  app.put('/settings/numbering', permit(org, 'invoice.configure'), zValidator('json', NumberingSchema), async (c) =>
-    c.json({ numbering: await store.setNumbering(orgOf(c), c.req.valid('json'), auditOf(c, { org_id: orgOf(c) })).catch(fail) }))
+  app.put('/settings/numbering', permit(org, 'invoice.configure'), zValidator('json', NumberingSchema), async (c) => {
+    const { time_zone: _ignored, ...input } = c.req.valid('json')
+    return c.json({ numbering: await store.setNumbering(orgOf(c), input, auditOf(c, { org_id: orgOf(c) })).catch(fail) })
+  })
   app.delete('/settings/numbering', permit(org, 'invoice.configure'), async (c) => {
     await store.clearNumbering(orgOf(c), auditOf(c, { org_id: orgOf(c) })).catch(fail)
     return c.json({ numbering: null })
@@ -188,7 +234,7 @@ export function invoicesRouter(store: Store, orgBaseUrl: string, org: OrgAccess,
   // /:ref route so `transactions` isn't captured as an invoice ref.
   app.get('/transactions', permit(org, 'invoice.read'), async (c) => {
     const { limit, offset } = pageQuery((n) => c.req.query(n), 100, 1000)
-    const page = pageOf(await store.listTransactions(orgOf(c), { limit: limit + 1, offset }), limit, offset)
+    const page = pageOf(await store.listTransactions(orgOf(c), { ...rangeOf((n) => c.req.query(n)), limit: limit + 1, offset }), limit, offset)
     return c.json({ transactions: page.rows, next_offset: page.next_offset })
   })
 
@@ -203,18 +249,20 @@ export function invoicesRouter(store: Store, orgBaseUrl: string, org: OrgAccess,
     const invoice = await store.getInvoice(orgOf(c), c.req.param('ref'))
     if (!invoice) return c.json({ error: 'not_found', message: 'Invoice not found' }, 404)
     const { limit, offset } = pageQuery((n) => c.req.query(n), 100, 1000)
-    const page = pageOf(await store.listTransactions(orgOf(c), { invoice_id: invoice.id, limit: limit + 1, offset }), limit, offset)
+    const page = pageOf(await store.listTransactions(orgOf(c), { ...rangeOf((n) => c.req.query(n)), invoice_id: invoice.id, limit: limit + 1, offset }), limit, offset)
     return c.json({ transactions: page.rows, next_offset: page.next_offset })
   })
 
   // The provider's document, whole: creates the invoice or replaces it (workspace: one record per invoice, whatever its source).
   // Registered before the `/:ref` routes. For services such as stripe-service and for a person's hand-entered documents.
   app.put('/invoices/mirror', permit(org, 'invoice.mirror'), zValidator('json', MirrorSchema), async (c) => {
-    const input = c.req.valid('json')
+    const input = days(c.req.valid('json'), OLD_MIRROR)
     if (input.source === 'local') return c.json({ error: 'invalid_source', message: 'A mirror is a document from elsewhere: source is stripe or manual' }, 422)
     if (input.source !== 'stripe' && input.source !== 'manual') return c.json({ error: 'invalid_source', message: 'source is stripe or manual' }, 422)
+    const { document_date } = input
+    if (document_date === undefined) return c.json({ error: 'bad_request', message: 'document_date is required' }, 400)
     const customer = await resolveCustomer(c.get('realm_token'), orgOf(c), input.customer_id).catch(fail)
-    const out = await store.mirrorInvoice(orgOf(c), { ...input, source: input.source, customer_id: customer.id, customer_name: customer.name }, auditOf(c, { org_id: orgOf(c) })).catch(fail)
+    const out = await store.mirrorInvoice(orgOf(c), { ...input, document_date, source: input.source, customer_id: customer.id, customer_name: customer.name }, auditOf(c, { org_id: orgOf(c) })).catch(fail)
     return c.json(out)
   })
 
@@ -238,7 +286,7 @@ export function invoicesRouter(store: Store, orgBaseUrl: string, org: OrgAccess,
   })
 
   app.post('/invoices/:ref/finalize', permit(org, 'invoice.finalize'), body(FinalizeSchema), async (c) => {
-    const invoice = await store.finalizeInvoice(orgOf(c), c.req.param('ref'), c.req.valid('json'), auditOf(c, { org_id: orgOf(c) })).catch(fail)
+    const invoice = await store.finalizeInvoice(orgOf(c), c.req.param('ref'), days(c.req.valid('json'), OLD_FINALIZE), auditOf(c, { org_id: orgOf(c) })).catch(fail)
     return c.json({ invoice })
   })
 
@@ -254,15 +302,20 @@ export function invoicesRouter(store: Store, orgBaseUrl: string, org: OrgAccess,
     return c.json({ invoice })
   })
 
-  // The number another system gave an invoice already issued, once. Fiscal identity: it takes the fiscal permission, and
-  // editing an issued invoice stays closed.
+  // The number another system gave an invoice already issued: set or changed here, taken off with DELETE. Fiscal
+  // identity: it takes the fiscal permission, and editing an issued invoice stays closed.
   app.put('/invoices/:ref/external-number', permit(org, 'invoice.fiscal_update'), zValidator('json', ExternalNumberSchema), async (c) => {
     const invoice = await store.setExternalNumber(orgOf(c), c.req.param('ref'), c.req.valid('json').external_number, auditOf(c, { org_id: orgOf(c) })).catch(fail)
     return c.json({ invoice })
   })
 
+  app.delete('/invoices/:ref/external-number', permit(org, 'invoice.fiscal_update'), async (c) => {
+    const invoice = await store.clearExternalNumber(orgOf(c), c.req.param('ref'), auditOf(c, { org_id: orgOf(c) })).catch(fail)
+    return c.json({ invoice })
+  })
+
   app.post('/invoices/:ref/void', permit(org, 'invoice.void'), body(VoidSchema), async (c) => {
-    const invoice = await store.voidInvoice(orgOf(c), c.req.param('ref'), c.req.valid('json').reason ?? '', auditOf(c, { org_id: orgOf(c) })).catch(fail)
+    const invoice = await store.voidInvoice(orgOf(c), c.req.param('ref'), c.req.valid('json'), auditOf(c, { org_id: orgOf(c) })).catch(fail)
     return c.json({ invoice })
   })
 

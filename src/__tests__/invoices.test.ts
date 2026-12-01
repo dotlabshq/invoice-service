@@ -233,7 +233,7 @@ describe('mount paths', () => {
     const res = await app.app.fetch(new Request('http://localhost/.well-known/service'))
     expect(res.status).toBe(200)
     expect(await json<{ name: string; api_version: string }>(res)).toMatchObject({
-      name: 'invoice', api_version: '1.0',
+      name: 'invoice', api_version: '2.0',
     })
   })
 })

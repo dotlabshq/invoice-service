@@ -43,8 +43,10 @@ export const readInvoices = defineProjection('invoices', InvoiceEvents, (on) => 
     lines: e.lines,
     subtotal_cents: e.subtotal_cents,
     total_cents: e.total_cents,
-    issued_at: e.issued_at,
-    due_at: e.due_at,
+    document_date: e.document_date ?? null,
+    due_date: e.due_date ?? null,
+    issued_at: e.issued_at ?? null, // events before 2.0; NULL for newer ones
+    due_at: e.due_at ?? null,
     number_text: e.number_text ?? null,
     series_key: e.series_key ?? null,
     external_number: e.external_number ?? null,
@@ -52,12 +54,19 @@ export const readInvoices = defineProjection('invoices', InvoiceEvents, (on) => 
   PaymentRecorded: on.PaymentRecorded.upsert((e) => ({
     amount_paid_cents: e.amount_paid_cents,
     status: e.status,
+    paid_date: e.paid_date ?? null,
   })),
-  InvoiceVoided: on.InvoiceVoided.upsert(() => ({
+  InvoiceVoided: on.InvoiceVoided.upsert((e) => ({
     status: 'void',
+    void_date: e.void_date ?? null,
+    void_reason: e.reason,
+    voided_at: e.at,
   })),
   InvoiceExternalNumberSet: on.InvoiceExternalNumberSet.upsert((e) => ({
     external_number: e.external_number,
+  })),
+  InvoiceExternalNumberCleared: on.InvoiceExternalNumberCleared.upsert(() => ({
+    external_number: '',
   })),
   // The provider's whole document. `number` is 0 and stays 0: a mirror has no number of the organization's own.
   InvoiceMirrored: on.InvoiceMirrored.upsert((e) => ({
@@ -74,10 +83,14 @@ export const readInvoices = defineProjection('invoices', InvoiceEvents, (on) => 
     tax_cents: e.tax_cents,
     total_cents: e.total_cents,
     amount_paid_cents: e.amount_paid_cents,
-    issued_at: e.issued_at,
-    due_at: e.due_at,
-    paid_at: e.paid_at,
-    voided_at: e.voided_at,
+    document_date: e.document_date ?? null,
+    due_date: e.due_date ?? null,
+    paid_date: e.paid_date ?? null,
+    void_date: e.void_date ?? null,
+    issued_at: e.issued_at ?? null,
+    due_at: e.due_at ?? null,
+    paid_at: e.paid_at ?? null,
+    voided_at: e.voided_at ?? null,
     provider_updated_at: e.provider_updated_at,
     metadata: e.metadata,
     short_id: e.short_id,
@@ -108,6 +121,7 @@ export const readTransactions = defineProjection('transactions', TransactionEven
     method: e.method,
     reference: e.reference,
     payment_id: e.payment_id ?? null,
+    document_date: e.document_date ?? null,
     created_at: e.at,
   })),
 }))

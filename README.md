@@ -14,7 +14,7 @@ See the workspace [README](../../README.md) for the whole map and
 
 ## Model
 
-`draft → finalized → paid | void`. Money is **integer cents**. Finalize assigns a
+`draft → finalized → paid | void`. Money is **integer cents**. Finalize dates the invoice, assigns a
 per-org number, freezes lines + totals (immutable after). Payments apply to the
 balance (overpayment rejected) and, in addition to updating the invoice, write a
 row to the **transaction ledger** (`read_transactions`, one row per money movement).
@@ -35,12 +35,12 @@ under `/api`.
 
 | Method | Path | Needs |
 |---|---|---|
-| `GET` | `/invoices` | `invoice.read` — list, every row with its `payment_status` (`?status`, `?payment_status=unpaid,partially_paid`, `?overdue=true`, `?source=`, `?fiscal_status=`, `?customer_id=`, `?external_number=`, `?limit&offset`, answers `next_offset`; filters combine with AND). `/transactions` and `/invoices/:ref/payments` take `limit&offset` and answer `next_offset` too |
+| `GET` | `/invoices` | `invoice.read` — list, every row with its `payment_status` (`?from`, `?to`, `?status`, `?payment_status=unpaid,partially_paid`, `?overdue=true`, `?source=`, `?fiscal_status=`, `?customer_id=`, `?external_number=`, `?limit&offset`, answers `next_offset`; filters combine with AND). `/transactions` and `/invoices/:ref/payments` take `from`, `to`, `limit&offset` and answer `next_offset` too |
 | `GET` | `/invoices/:ref` | `invoice.read` — one invoice (lines, totals, balance, `payments`) |
 | `GET` `PUT` `DELETE` | `/settings/numbering` | `invoice.read` / `invoice.configure` — the numbering series |
 | `PUT` | `/invoices/mirror` | `invoice.mirror` — keep a provider's document as an invoice (create or replace) |
 | `PUT` | `/invoices/:ref/fiscal` | `invoice.fiscal_update` — record the invoice's state with a tax system |
-| `PUT` | `/invoices/:ref/external-number` | `invoice.fiscal_update` — the number another system gave an issued invoice, once |
+| `PUT` `DELETE` | `/invoices/:ref/external-number` | `invoice.fiscal_update` — set, change or clear the number another system gave an issued invoice |
 | `POST` | `/invoices` | `invoice.write` — create a draft (resolves the customer) |
 | `PATCH` | `/invoices/:ref` | `invoice.write` — edit a draft |
 | `POST` | `/invoices/:ref/finalize` | `invoice.finalize` — assign number + freeze |
@@ -52,6 +52,58 @@ under `/api`.
 Every field is **snake_case** (`short_id`, `customer_id`, `total_cents`, `unit_price_cents`, …). A request body that still
 uses the old camelCase names (`customerId`, `unitPriceCents`, `productId`, `issuedAt`, `dueAt`, `amountCents`) is read the
 way it was meant; answers are snake_case only. The contract is [`openapi.yaml`](./openapi.yaml).
+
+## Upgrading to 2.0
+
+Workspace [ADR 0010](../../docs/adr/0010-document-dates-and-numbers.md). Business dates are calendar days (`YYYY-MM-DD`, no
+time zone) read through `@baseworks/core`; `created_at` and `updated_at` stay, for audit.
+
+### Renamed fields
+
+Answers carry only the new names.
+
+| Where | Before | 2.0 |
+|---|---|---|
+| invoice | `issued_at` (ms) | `document_date` (day; `null` while a draft) |
+| invoice | `due_at` (ms) | `due_date` (day) |
+| invoice | not answered | `paid_date`, `void_date`, `void_reason`, `display_number` |
+| invoice `payments[]` | `paid_at` (ms, server time) | `document_date` (day of the payment), `created_at` (ms) |
+| transaction | — | `document_date` |
+| finalize input | `issued_at`, `due_at` | `document_date`, `due_date` |
+| mirror input | `issued_at`, `due_at`, `paid_at`, `voided_at` | `document_date`, `due_date`, `paid_date`, `void_date` |
+| payment input | — | `document_date` |
+| void input | — | `void_date` |
+| numbering | `time_zone` | gone |
+| client types | `issuedAt`, `dueAt` aliases | gone |
+| GraphQL | `dueAt: Float` | `documentDate: String`, `dueDate: String` |
+
+For **this release only**, the old inputs are still read: `issued_at`, `due_at` (and `issuedAt`, `dueAt`), `paid_at`,
+`voided_at` as the UTC day of the instant (`0` = none), never together with the new name (`400 bad_request`); `time_zone`
+on `PUT /settings/numbering` is accepted and **ignored**.
+
+### Changed rules
+
+- **Every local invoice takes an internal number at finalize**, also one with an `external_number` (before: `number` 0 and
+  the external number as `number_text`). Invoices already finalized that way stay as they are.
+- **Numbers and dates rise together**: a finalize whose `document_date` is before the latest numbered invoice of the same
+  series is `409 date_before_series`. A series that already holds a future-dated invoice refuses until that day.
+- **A `document_date` or `void_date` is never in the future** (UTC). Before, `issued_at` could be.
+- **The year of a number is the year of `document_date`**; no time zone. A caller that wants its own calendar day sends it:
+  the default is today in UTC.
+- **The external number is not set once any more**: `PUT` changes it, `DELETE` clears it, on finalized, paid and **void**
+  invoices (`409 void` and `409 external_number_set` are gone from that route). A Stripe mirror stays refused.
+- **It is unique among the invoices that hold one, void ones included**: to move it, clear it first.
+- **A mirror needs a `document_date`** (or the deprecated `issued_at`).
+- **Lists** take `from` / `to` and are ordered newest first by (`document_date`, `created_at`, `id`), no longer by creation
+  time; drafts come first and are left out by a window.
+- **Overdue** is a due date before today (UTC); before, an instant before now.
+- `api_version` in the manifest is `2.0`.
+
+### Deploy
+
+Publish `@baseworks/core` 0.6.0 first. Deploy the service before any caller takes the 2.0 client: a 1.x service ignores
+`document_date`. Nothing is migrated or rewritten: rows from before are read as days. **Rolling back to 1.2.x** shows
+invoices written by 2.0 with no issue or due date, and its numbering would not see their dates: treat 2.0 as one-way.
 
 ## Who may do what
 
@@ -102,7 +154,7 @@ a boolean or null each), `tax_cents`, `fiscal` and a derived `payment_status`.
   finishes it. Allowed on mirrors too: it is how a Stripe payment reaches its mirror, and a mirror takes the amount the
   provider says (it may differ from the total).
 - **`payment_status`** is `unpaid`, `partially_paid`, `paid`, or `not_due` (a draft and a void invoice). The list shows it on
-  every row and filters by it, by `overdue=true` (finalized, so owed, with a due date in the past), `source`, `fiscal_status`
+  every row and filters by it, by `overdue=true` (finalized, so owed, with a due date before today), `source`, `fiscal_status`
   and `customer_id`.
 - **Fiscal state** (`not_submitted`, `queued`, `submitted`, `accepted`, `rejected`, `cancelled`) is changed only through
   `PUT /invoices/:ref/fiscal`, which needs `invoice.fiscal_update`, on any invoice that is not a draft. Each change is an
@@ -113,52 +165,50 @@ Events: `InvoiceMirrored`, `InvoiceFiscalChanged`; `PaymentRecorded` and `Transa
 `InvoiceDrafted` / `InvoiceUpdated` gain `source` / `metadata`. All additive: old events fold with the new defaults (`local`,
 no refs, `{}`, no tax, no fiscal state). Rolling back to 1.0 leaves mirrors unreadable as invoices, so treat 1.1.0 as one-way.
 
-## Numbers (1.2.0)
+## Dates
 
-- **A series per organization**, set with `PUT /settings/numbering` (`invoice.configure`): `{ prefix, digits, yearly, next, time_zone }`. A
-  number reads `PREFIX` (3 uppercase letters or digits) + the **issue year** (4 digits, the calendar year of the issue date in `time_zone`) + the counter zero-padded to `digits`:
-  prefix `BSF`, 9 digits, counter 148 → `BSF2026000000148` (the e-Fatura shape). `yearly: true` restarts the counter each
-  calendar year of the issue date; `next` continues an existing series (this year's counter, when yearly) and can only go
-  forward (`409 next_behind`). `GET` shows it with `next` and `next_text` (what the next invoice would read); `DELETE` goes back to
-  plain 1, 2, 3. An organization without a series keeps today's numbering. A different prefix is a different series with its own
-  counter. **Changing the series never renumbers a finalized invoice**; it only decides what comes next.
-- **`time_zone`** (an IANA name such as `Europe/Istanbul`, validated; **UTC when none is set**) decides which year an invoice belongs
-  to, for the year in the number and for the yearly restart: an invoice issued at 00:30 on 1 January in Istanbul is in the new
-  year's series although UTC still says December. A later `PUT` that omits it keeps it. Changing it renumbers nothing. **Set it
-  before the first invoice of a series.**
-- Every invoice answers `number` (the counter; `null` for a draft and for an invoice whose number is external) and `number_text`
-  (the number as printed). For plain numbering they read `7` and `"7"`.
-- **`external_number`** (up to 64 characters, no stray spaces) is a number another system gave a *local* invoice (an e-Fatura
-  portal's): set on create, on a draft's `PATCH` (`null` clears), or at finalize; shown in every answer; `GET /invoices?external_number=`
-  is exact. It is **unique among the organization's non-void invoices** (`409 external_number_taken`; a void invoice lets go of it).
-  **When an invoice has one at finalize, that is its number and the series does not advance**, so the two cannot disagree
-  (`number: null`, `number_text` = the external number). A finalize that names a different one than the draft has is
-  `409 external_number_set`. Mirrors keep their `external_refs` as they are.
-- **Gap-free and race-free.** The next counter is read from what has been finalized, and two finalizes that pick the same counter
-  are told apart by a claim: a stream of its own written at expected version, so only one wins and the other looks again. A claim
-  is given back when its finalize fails (a concurrent finalize of the same invoice, say), so a failed finalize does not burn a
-  number. What can still leave a gap: **nothing reachable through the API**. A process that dies between taking a number and
-  writing the finalize leaves a claim that expires after 10 seconds; until then other finalizes wait for it, afterwards one takes
-  the number over, so even that opens no gap (the counter is always recomputed from the finalized invoices). A *void* invoice keeps
-  its number (it was issued) and the series does not reuse it, which is what a legal sequence wants. Tests hammer concurrent finalizes.
-  The series' `digits` bound the counter: past them a finalize is `409 series_exhausted`.
+- `document_date` is the one date a period, a number, a balance or a list follows. Given at finalize (default today, UTC); a
+  draft has none. A payment has its own (`POST /invoices/:ref/payments`, default today); `paid_date` is derived from the one
+  that settled the invoice. A void has `void_date` (default today) and `void_reason`.
+- Events written before 2.0 hold `issued_at` / `due_at` / `paid_at` / `voided_at` in epoch millis; the service reads them as
+  UTC days. A list asks the read model for old and new rows apart and merges them, so no migration or rebuild is needed.
 
-### The number of an invoice already issued (1.2.1)
+## Numbers
 
-An invoice entered or issued before the other system (the e-Arşiv / GİB portal, say) has numbered it gets that number
-afterwards with `PUT /invoices/:ref/external-number`, body `{ external_number }`. It is fiscal identity, so it takes
+Two numbers with two names.
+
+- **Internal** (`number`, `number_text`, `series_key`): the service's own series, assigned at finalize to every local invoice,
+  never changed or reused; a void invoice keeps it. A mirror has none.
+- **A series per organization**, set with `PUT /settings/numbering` (`invoice.configure`): `{ prefix, digits, yearly, next }`.
+  A number reads `PREFIX` (3 uppercase letters or digits) + the **year of `document_date`** + the counter zero-padded to
+  `digits`: prefix `BSF`, 9 digits, counter 148 → `BSF2026000000148` (the e-Fatura shape). `yearly: true` restarts the
+  counter each calendar year; `next` continues an existing series and can only go forward (`409 next_behind`). `GET` shows
+  `next` and `next_text` (for today); `DELETE` goes back to plain 1, 2, 3. A different prefix is a different series.
+  **Changing the series never renumbers a finalized invoice.**
+- **Numbers and dates rise together** inside a series: a finalize dated before its latest numbered invoice is
+  `409 date_before_series` (with `latest_invoice_id`, `latest_number_text`, `latest_document_date`).
+- **Gap-free and race-free.** The next counter is read from what has been finalized, and two finalizes that pick the same
+  counter are told apart by a claim: a stream of its own written at expected version, so only one wins and the other looks
+  again. A claim is given back when its finalize fails. A process that dies between the two leaves a claim that expires after
+  10 seconds, so even that opens no gap. The series' `digits` bound the counter: past them `409 series_exhausted`.
+- **External** (`external_number`, up to 64 characters, no stray spaces): a number another system gave a local invoice. Set on
+  create, on a draft's `PATCH` (`null` clears) or at finalize (`409 external_number_set` if the draft has a different one);
+  `GET /invoices?external_number=` is exact. **Unique among the invoices that hold one**, void ones included
+  (`409 external_number_taken`).
+- **`display_number`** (read only) is the external number if there is one, else `number_text`.
+- Records are linked by invoice id, never by either number.
+
+### The external number of an issued invoice
+
+`PUT /invoices/:ref/external-number` `{ external_number }` sets or changes it; `DELETE` clears it. Both need
 `invoice.fiscal_update`; `PATCH` stays closed on an issued invoice.
 
-- Only a **finalized or paid** invoice of source `local` or `manual`, and only **once**. `409 use_update` for a draft (set it
-  by `PATCH` or at finalize), `409 void`, `409 mirrored` for a `stripe` mirror, `409 external_number_set` if it already has a
-  different one. The same number again answers `200` and writes nothing.
-- Same shape and uniqueness as on create (`409 external_number_taken`; of two invoices asking for one number at once, one wins).
-- It only records `external_number`: **`number`, `number_text` and the series stay as issued** (a manual mirror keeps both null).
-- **A mistaken number is not corrected here.** Correct it as any issued document: void the invoice and issue it again (a paid
-  invoice, or one with payments, cannot be voided yet, so check the number before you send it). A manual mirror is voided by
-  the mirror upsert.
-
-Event: `InvoiceExternalNumberSet { external_number, at }`, audited like the rest; old events fold unchanged.
+- On a **finalized, paid or void** invoice that is not a Stripe mirror (a hand-entered `manual` document takes it too, as
+  before). `409 use_update` for a draft, `409 mirrored` for a `stripe` mirror.
+- The same number again, or clearing none, answers `200` and writes nothing.
+- A number is **moved** by clearing it where it is, then setting it on the other (a void invoice and its replacement).
+- Events `InvoiceExternalNumberSet { external_number, previous, at }` and `InvoiceExternalNumberCleared { previous, at }`,
+  with the actor.
 
 ## Writes decide on the version they write
 
@@ -207,7 +257,7 @@ with the fallback) and after org-service, which must know how to register apps.
 
 `@baseworks/invoice/mcp` exports `invoiceTools()` for an MCP server built with `@baseworks/mcp` (`invoice_list`,
 `invoice_get`, `invoice_numbering`, `invoice_transactions`, `invoice_create`, `invoice_update`, `invoice_finalize`,
-`invoice_set_external_number`, `invoice_record_payment`, `invoice_configure_numbering`, `invoice_void`). See the [client README](./clients/ts/README.md). mcp-service has not composed them yet.
+`invoice_set_external_number`, `invoice_clear_external_number`, `invoice_record_payment`, `invoice_configure_numbering`, `invoice_void`). See the [client README](./clients/ts/README.md). mcp-service has not composed them yet.
 
 ## Tests
 

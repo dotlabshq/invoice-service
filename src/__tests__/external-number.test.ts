@@ -1,6 +1,6 @@
 /**
- * invoice-service 1.2.1: the number another system gave an invoice that is already issued (the e-Arşiv / GİB portal's),
- * recorded once, by its own permission. Every state of an invoice, the permission, uniqueness, the races, and old events.
+ * The number another system gave an invoice that is already issued (the e-Arşiv / GİB portal's): set, changed and
+ * cleared (2.0), by its own permission. Every state of an invoice, the permission, uniqueness, the races, and old events.
  */
 import { createHash } from 'node:crypto'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
@@ -58,25 +58,25 @@ const get = async (id: string) => (await call('GET', `/invoices/${id}`)).body['i
 const setNumber = (id: string, external_number: unknown, token?: string) => call('PUT', `/invoices/${id}/external-number`, { external_number }, token)
 const mirrorDoc = (source: 'stripe' | 'manual', id: string, o: J = {}) => ({
   source, external_ref: { system: source === 'stripe' ? 'stripe' : 'gib', id }, customer_id: 'cus_1', currency: 'TRY',
-  lines: [{ description: 'x', quantity: 1, unit_price_cents: 100, amount_cents: 100 }], subtotal_cents: 100, tax_cents: 0, total_cents: 100, status: 'finalized', issued_at: 1, provider_updated_at: 1, ...o,
+  lines: [{ description: 'x', quantity: 1, unit_price_cents: 100, amount_cents: 100 }], subtotal_cents: 100, tax_cents: 0, total_cents: 100, status: 'finalized', document_date: '2026-01-05', provider_updated_at: 1, ...o,
 })
 const mirror = async (source: 'stripe' | 'manual', id: string, o: J = {}) => (await call('PUT', '/invoices/mirror', mirrorDoc(source, id, o))).body['invoice'] as J
 
 describe('by state', () => {
-  it('a finalized invoice takes it once; number, number_text and the series stay as issued', async () => {
+  it('a finalized invoice takes it; number, number_text and the series stay as issued', async () => {
     await call('PUT', '/settings/numbering', { prefix: 'BSF', digits: 9, yearly: false, next: 148 })
     const id = await finalized()
     const before = await get(id)
     const next = (await call('GET', '/settings/numbering')).body['numbering'].next
     const res = await setNumber(id, 'GIB2026000000001')
     expect(res.status).toBe(200)
-    expect(res.body['invoice']).toMatchObject({ status: 'finalized', external_number: 'GIB2026000000001', number: before['number'], number_text: before['number_text'], total_cents: before['total_cents'], lines: before['lines'], issued_at: before['issued_at'] })
+    expect(res.body['invoice']).toMatchObject({ status: 'finalized', external_number: 'GIB2026000000001', number: before['number'], number_text: before['number_text'], total_cents: before['total_cents'], lines: before['lines'], document_date: before['document_date'], display_number: 'GIB2026000000001' })
     expect((await get(id))['external_number']).toBe('GIB2026000000001')
     expect(((await call('GET', '/invoices?external_number=GIB2026000000001')).body['invoices'] as J[]).map((i) => i['id'])).toEqual([id])
     expect((await call('GET', '/settings/numbering')).body['numbering'].next).toBe(next)
     const events = await stream(id)
     expect(events.map((e) => e.type)).toEqual(['InvoiceDrafted', 'InvoiceFinalized', 'InvoiceExternalNumberSet'])
-    expect(events[2]!.payload).toEqual({ external_number: 'GIB2026000000001', at: expect.any(Number) })
+    expect(events[2]!.payload).toEqual({ external_number: 'GIB2026000000001', previous: '', at: expect.any(Number) })
     // the short id names it too
     expect((await setNumber(before['short_id'], 'GIB2026000000001')).status).toBe(200)
   })
@@ -100,16 +100,12 @@ describe('by state', () => {
     expect(await eventCount()).toBe(before)
   })
 
-  it('a void invoice is void, whatever number it has', async () => {
-    const id = await finalized(), had = await finalized({ external_number: 'V-1' })
-    for (const i of [id, had]) await call('POST', `/invoices/${i}/void`, {})
-    const before = await eventCount()
-    for (const [i, n] of [[id, 'V-2'], [had, 'V-1']] as const) {
-      const res = await setNumber(i, n)
-      expect(res.status).toBe(409)
-      expect(res.body['error']).toBe('void')
-    }
-    expect(await eventCount()).toBe(before)
+  it('a void invoice takes it too, and stays void', async () => {
+    const id = await finalized()
+    await call('POST', `/invoices/${id}/void`, {})
+    const res = await setNumber(id, 'V-2')
+    expect(res.status).toBe(200)
+    expect(res.body['invoice']).toMatchObject({ status: 'void', external_number: 'V-2', number: 1, display_number: 'V-2' })
   })
 
   it('a stripe mirror is mirrored (and says the source); a hand-entered one takes it and keeps it through an upsert', async () => {
@@ -118,31 +114,56 @@ describe('by state', () => {
     expect(refused.status).toBe(409)
     expect(refused.body).toMatchObject({ error: 'mirrored', source: 'stripe' })
     expect((await get(s['id']))['external_number']).toBeNull()
+    expect((await call('DELETE', `/invoices/${s['id']}/external-number`)).body).toMatchObject({ error: 'mirrored', source: 'stripe' })
 
     const m = await mirror('manual', 'doc-1')
     const res = await setNumber(m['id'], 'M-1')
     expect(res.status).toBe(200)
     expect(res.body['invoice']).toMatchObject({ source: 'manual', external_number: 'M-1', number: null, number_text: null })
-    expect(await mirror('manual', 'doc-1', { provider_updated_at: 2, status: 'paid', paid_at: 2 })).toMatchObject({ status: 'paid', external_number: 'M-1' })
+    expect(await mirror('manual', 'doc-1', { provider_updated_at: 2, status: 'paid', paid_date: '2026-01-06' })).toMatchObject({ status: 'paid', external_number: 'M-1' })
   })
 
-  it('the same number again answers 200 and writes nothing; another one is external_number_set', async () => {
+  it('the same number again answers 200 and writes nothing; another one replaces it, and the event keeps the previous', async () => {
     const id = await finalized()
-    await setNumber(id, 'ONCE-1')
-    const issuedWith = await finalized({ external_number: 'ONCE-2' }) // given before finalize
+    await setNumber(id, 'ONE')
     const before = await eventCount()
-    for (const [i, n] of [[id, 'ONCE-1'], [issuedWith, 'ONCE-2']] as const) {
-      const same = await setNumber(i, n)
-      expect(same.status).toBe(200)
-      expect(same.body['invoice'].external_number).toBe(n)
-      const other = await setNumber(i, 'ONCE-3')
-      expect(other.status).toBe(409)
-      expect(other.body['error']).toBe('external_number_set')
-    }
+    expect((await setNumber(id, 'ONE')).status).toBe(200)
     expect(await eventCount()).toBe(before)
-    expect((await get(id))['external_number']).toBe('ONCE-1')
+    const changed = await setNumber(id, 'TWO')
+    expect(changed.body['invoice']).toMatchObject({ external_number: 'TWO', display_number: 'TWO', number: 1, number_text: '1' })
+    const last = (await stream(id)).at(-1)!
+    expect(last).toMatchObject({ type: 'InvoiceExternalNumberSet', payload: { external_number: 'TWO', previous: 'ONE' } })
+    expect(last.actor).toBe('user:u-ada')
+    // the old one is free again
+    expect((await setNumber(await finalized(), 'ONE')).status).toBe(200)
     // and update stays closed on an issued invoice
-    expect((await call('PATCH', `/invoices/${id}`, { external_number: 'ONCE-3' })).body['error']).toBe('not_draft')
+    expect((await call('PATCH', `/invoices/${id}`, { external_number: 'THREE' })).body['error']).toBe('not_draft')
+  })
+
+  it('DELETE clears it from a finalized, paid or void invoice, once, with the previous value in the event', async () => {
+    const open = await finalized({ external_number: 'C-1' }), paid = await finalized({ external_number: 'C-2' }), voided = await finalized({ external_number: 'C-3' })
+    await call('POST', `/invoices/${paid}/payments`, { amount_cents: 9800 })
+    await call('POST', `/invoices/${voided}/void`, {})
+    for (const [id, previous] of [[open, 'C-1'], [paid, 'C-2'], [voided, 'C-3']] as const) {
+      const res = await call('DELETE', `/invoices/${id}/external-number`)
+      expect(res.status).toBe(200)
+      expect(res.body['invoice']).toMatchObject({ external_number: null, display_number: res.body['invoice'].number_text })
+      expect((await stream(id)).at(-1)).toMatchObject({ type: 'InvoiceExternalNumberCleared', payload: { previous } })
+    }
+    const before = await eventCount()
+    expect((await call('DELETE', `/invoices/${open}/external-number`)).status).toBe(200) // nothing to clear
+    expect((await call('DELETE', `/invoices/${await draft()}/external-number`)).body['error']).toBe('use_update')
+    expect((await call('DELETE', '/invoices/nope/external-number')).status).toBe(404)
+    expect(await eventCount()).toBe(before + 1) // the draft only
+  })
+
+  it('moves from a void invoice to the one that replaces it, by clearing first', async () => {
+    const a = await finalized({ external_number: 'MOVE-1' })
+    await call('POST', `/invoices/${a}/void`, {})
+    const b = await finalized()
+    expect((await setNumber(b, 'MOVE-1')).body['error']).toBe('external_number_taken')
+    await call('DELETE', `/invoices/${a}/external-number`)
+    expect((await setNumber(b, 'MOVE-1')).status).toBe(200)
   })
 
   it('refuses a missing, empty, too long or padded number, and an unknown invoice', async () => {
@@ -168,6 +189,7 @@ describe('the permission is invoice.fiscal_update', () => {
       const res = await setNumber(id, 'P-1')
       expect(res.status, role).toBe(403)
       expect(res.body).toMatchObject({ error: 'forbidden', permission: 'invoice.fiscal_update' })
+      expect((await call('DELETE', `/invoices/${id}/external-number`)).status, role).toBe(403)
     }
     as('admin')
     const readOnly = await setNumber(id, 'P-1', sign({ sub: 'u-ada', type: 'human', kind: 'human', via: 'token', credential_id: 't1', access: ['read'] }))
@@ -177,7 +199,7 @@ describe('the permission is invoice.fiscal_update', () => {
   })
 })
 
-describe('unique among the organization\'s non-void invoices', () => {
+describe('unique among the invoices that hold one', () => {
   it('a number another invoice holds is external_number_taken: a draft\'s, an issued one\'s, one set this way', async () => {
     await draft({ external_number: 'U-draft' })
     await finalized({ external_number: 'U-issued' })
@@ -192,8 +214,10 @@ describe('unique among the organization\'s non-void invoices', () => {
     expect((await get(id))['external_number']).toBeNull()
     // and it is taken for everyone else too
     expect((await call('POST', '/invoices', { customer_id: 'cus_1', currency: 'TRY', lines: LINES, external_number: 'U-set' })).body['error']).toBe('external_number_taken')
-    // voiding the holder lets go of it
+    // voiding the holder does not let go of it; clearing does
     await call('POST', `/invoices/${first}/void`, {})
+    expect((await setNumber(id, 'U-set')).status).toBe(409)
+    await call('DELETE', `/invoices/${first}/external-number`)
     expect((await setNumber(id, 'U-set')).status).toBe(200)
   })
 
@@ -274,7 +298,8 @@ describe('old events', () => {
     expect((await setNumber('old-x', 'GIB-OLD')).status).toBe(200)
     const { updated_at: _a, ...was } = before
     const { updated_at: _b, ...now } = await get('old-x')
-    expect(now).toEqual({ ...was, external_number: 'GIB-OLD' })
+    expect(was).toMatchObject({ document_date: '1970-01-01', due_date: null, display_number: '7' })
+    expect(now).toEqual({ ...was, external_number: 'GIB-OLD', display_number: 'GIB-OLD' })
     await call('POST', '/invoices/old-x/payments', { amount_cents: 500 })
     expect(await get('old-x')).toMatchObject({ status: 'paid', external_number: 'GIB-OLD', number: 7 })
   })

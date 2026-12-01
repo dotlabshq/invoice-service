@@ -1,4 +1,6 @@
+import type { DocumentDate } from '@baseworks/core/document-date'
 import type { FiscalStatus, InvoiceSource, InvoiceStatus } from './events.js'
+export type { DocumentDate } from '@baseworks/core/document-date'
 export type { FiscalStatus, InvoiceSource, InvoiceStatus } from './events.js'
 
 // ── read-model row (snake_case — foldbase read_invoices table) ────────────────
@@ -15,8 +17,9 @@ export interface InvoiceRow {
   subtotal_cents: number
   total_cents: number
   amount_paid_cents: number
-  issued_at: number // 0 while draft
-  due_at: number // 0 = none
+  // Before 2.0 (epoch millis): what rows folded from old events hold. Newer rows hold the days below.
+  issued_at: number | null // 0 while draft
+  due_at: number | null // 0 = none
   created_at: number
   updated_at: number
   // 1.1.0: NULL on rows written before it (read as `local`, no refs, `{}`, no tax, no fiscal state).
@@ -37,6 +40,12 @@ export interface InvoiceRow {
   number_text: string | null
   series_key: string | null
   external_number: string | null
+  // 2.0: calendar days `YYYY-MM-DD`
+  document_date: string | null
+  due_date: string | null
+  paid_date: string | null
+  void_date: string | null
+  void_reason: string | null
 }
 
 // ── REST DTOs (snake_case, as every service in the realm speaks: ADR-0003) ───
@@ -100,7 +109,10 @@ export interface InvoicePayment {
   currency: string
   method: string | null
   reference: string | null
-  paid_at: number
+  /** The day of the payment. */
+  document_date: DocumentDate
+  /** When it was recorded (epoch millis): audit and the order inside one day. */
+  created_at: number
 }
 
 export interface InvoiceDto {
@@ -118,8 +130,13 @@ export interface InvoiceDto {
   amount_paid_cents: number
   /** total_cents − amount_paid_cents (0 for draft/void semantics aside). */
   balance_cents: number
-  issued_at: number | null
-  due_at: number | null
+  /** The invoice date (calendar day); `null` while a draft. Every period, number and list window follows it. */
+  document_date: DocumentDate | null
+  due_date: DocumentDate | null
+  /** The day of the payment that settled it; `null` unless paid (and for a mirror paid with no date and no payment). */
+  paid_date: DocumentDate | null
+  void_date: DocumentDate | null
+  void_reason: string | null
   created_at: number
   updated_at: number
   /** `local` (made here), `stripe`, `manual` (entered from a document issued elsewhere). Old invoices are `local`. */
@@ -130,12 +147,15 @@ export interface InvoiceDto {
   payment_status: PaymentStatus
   fiscal: Fiscal | null
   /**
-   * The number as printed: `BSF2026000000148` in a series, `7` without one, the external number when the invoice has one.
-   * `null` while a draft. `number` is the series' counter (`null` when the number is the external one).
+   * The internal number as printed: `BSF2026000000148` in a series, `7` without one. `null` while a draft and for a
+   * mirror. (An invoice finalized with an external number before 2.0 took no internal one: `number` is `null` and this
+   * holds that external number.)
    */
   number_text: string | null
-  /** A number given by another system (an e-Fatura portal, say), up to 64 characters. Unique among non-void invoices. */
+  /** A number given by another system (an e-Fatura portal, say), up to 64 characters. Unique among the invoices that hold one. */
   external_number: string | null
+  /** Read only: `external_number` if there is one, else `number_text`. */
+  display_number: string | null
   /** Only `GET /invoices/:ref` includes the payments. */
   payments?: InvoicePayment[]
 }
@@ -155,10 +175,6 @@ export interface InvoiceDeprecated {
   amountPaidCents: number
   /** @deprecated Read `balance_cents`. */
   balanceCents: number
-  /** @deprecated Read `issued_at`. */
-  issuedAt: number | null
-  /** @deprecated Read `due_at`. */
-  dueAt: number | null
   /** @deprecated Read `created_at`. */
   createdAt: number
   /** @deprecated Read `updated_at`. */
@@ -185,7 +201,7 @@ export interface CreateInvoiceInput {
   currency: string
   lines: InvoiceLineInput[]
   metadata?: Metadata
-  /** A number from another system; the invoice keeps it and takes none from the series at finalize. */
+  /** A number from another system; the invoice keeps it beside the internal number it gets at finalize. */
   external_number?: string
   /** @deprecated Send `customer_id`. */
   customerId?: string
@@ -203,15 +219,19 @@ export interface UpdateInvoiceInput {
 }
 
 export interface FinalizeInvoiceInput {
-  /** Epoch millis; defaults to now server-side. */
-  issued_at?: number
-  /** Epoch millis; 0/omitted = no due date. */
-  due_at?: number
-  /** The number another system gave it. Then it is the invoice's number and the series does not advance. */
+  /** `YYYY-MM-DD`; defaults to today (UTC) server-side; a future date is refused. */
+  document_date?: DocumentDate | string
+  /** `YYYY-MM-DD`; omitted = no due date. */
+  due_date?: DocumentDate | string
+  /** The number another system gave it, kept beside the internal number. */
   external_number?: string
-  /** @deprecated Send `issued_at`. */
+  /** @deprecated Send `document_date`. Epoch millis, read as its UTC day; not together with `document_date`. */
+  issued_at?: number
+  /** @deprecated Send `due_date`. Epoch millis, read as its UTC day (0 = none); not together with `due_date`. */
+  due_at?: number
+  /** @deprecated Send `document_date`. */
   issuedAt?: number
-  /** @deprecated Send `due_at`. */
+  /** @deprecated Send `due_date`. */
   dueAt?: number
 }
 
@@ -221,17 +241,34 @@ export interface RecordPaymentInput {
   reference?: string
   /** The pay record this settles. Idempotency key: the same id twice changes nothing. */
   payment_id?: string
+  /** The day of the payment, `YYYY-MM-DD`; defaults to today (UTC); a future date is refused. */
+  document_date?: DocumentDate | string
   /** @deprecated Send `amount_cents`. */
   amountCents?: number
 }
 
+export interface VoidInvoiceInput {
+  /** `YYYY-MM-DD`; defaults to today (UTC); a future date is refused. */
+  void_date?: DocumentDate | string
+}
+
+/** The `from` / `to` window of a list: calendar days, both included, compared with `document_date`. */
+export interface DocumentDateRangeInput {
+  from?: DocumentDate | string
+  to?: DocumentDate | string
+}
+
 export interface ListInvoicesOptions {
+  /** Only invoices dated this day or later (`document_date`); drafts have no date and are left out. */
+  from?: DocumentDate | string
+  /** Only invoices dated this day or earlier. */
+  to?: DocumentDate | string
   limit?: number
   offset?: number
   status?: string
   /** One or several (an array is sent comma-separated). */
   payment_status?: PaymentStatus | PaymentStatus[]
-  /** Unpaid or partially paid, with a due date in the past. */
+  /** Unpaid or partially paid, with a due date before today (UTC). */
   overdue?: boolean
   source?: InvoiceSource
   fiscal_status?: FiscalStatus
@@ -251,9 +288,18 @@ export interface MirrorInvoiceInput {
   tax_cents: number
   total_cents: number
   status: 'finalized' | 'paid' | 'void'
-  issued_at: number
+  /** The provider's invoice date, `YYYY-MM-DD`. Required (unless the deprecated `issued_at` is sent). */
+  document_date?: DocumentDate | string
+  due_date?: DocumentDate | string
+  paid_date?: DocumentDate | string
+  void_date?: DocumentDate | string
+  /** @deprecated Send `document_date`. Epoch millis, read as its UTC day; never together with the new name. */
+  issued_at?: number
+  /** @deprecated Send `due_date`. */
   due_at?: number
+  /** @deprecated Send `paid_date`. */
   paid_at?: number
+  /** @deprecated Send `void_date`. */
   voided_at?: number
   /** The provider's own "updated" time: an upsert older than what is stored is ignored. */
   provider_updated_at: number
@@ -268,13 +314,11 @@ export interface MirrorResult {
   stale?: boolean
 }
 
-/** An organization's numbering series. `number_text` is `${prefix}${issue year}${counter, zero-padded to digits}`. */
+/** An organization's numbering series. `number_text` is `${prefix}${year of document_date}${counter, zero-padded to digits}`. */
 export interface Numbering {
   prefix: string
   digits: number
   yearly: boolean
-  /** IANA name (`Europe/Istanbul`); `UTC` when none is set. The year in the number and the yearly reset follow the issue date in it. */
-  time_zone: string
   /** The counter the next invoice finalized now would get. */
   next: number
   /** What that number would read, for the current year. */
@@ -287,9 +331,9 @@ export interface NumberingInput {
   prefix: string
   /** 1 to 12; 9 for e-Fatura. */
   digits: number
-  /** true: the counter restarts each calendar year (of the issue date). */
+  /** true: the counter restarts each calendar year (of `document_date`). */
   yearly: boolean
-  /** IANA name. Omitted: stays as it was (UTC if never set). */
+  /** @deprecated Accepted and ignored in 2.0, to be removed: the year is that of `document_date`, a calendar day. */
   time_zone?: string
   /** The counter to continue from (this year's, when yearly). Omitted: the series continues where it is. It can only go forward. */
   next?: number
@@ -316,6 +360,8 @@ export interface TransactionRow {
   method: string
   reference: string
   payment_id: string | null
+  /** 2.0; NULL on rows folded from older events (the day of `created_at`). */
+  document_date: string | null
   created_at: number
   updated_at: number
 }
@@ -332,6 +378,8 @@ export interface TransactionDto {
   method: string | null
   reference: string | null
   payment_id: string | null
+  /** The day of the payment. */
+  document_date: DocumentDate
   created_at: number
 }
 

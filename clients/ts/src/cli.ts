@@ -13,8 +13,9 @@ import type { ApiClient } from '@baseworks/cli/client'
  *
  * Usage: `dtab invoices` (list) · `inv` alias · `invoices create --customer <ref>
  *        --currency USD --line "Consulting|10|150.00"` · `invoices get <ref>` ·
- *        `invoices finalize <ref>` · `invoices set-external-number <ref> <number>` ·
- *        `invoices pay <ref> --amount 150.00` · `invoices void <ref>`
+ *        `invoices finalize <ref> [--date YYYY-MM-DD]` · `invoices set-external-number <ref> <number>` ·
+ *        `invoices clear-external-number <ref>` · `invoices pay <ref> --amount 150.00` · `invoices void <ref>` ·
+ *        `invoices ls --from 2027-01-01 --to 2027-01-31`
  */
 export interface InvoiceCliDeps {
   http: ApiClient
@@ -33,6 +34,9 @@ type InvoiceRow = {
   amount_paid_cents: number
   balance_cents: number
   created_at?: number
+  document_date?: string | null
+  due_date?: string | null
+  display_number?: string | null
   number_text?: string | null
   external_number?: string | null
   payment_status?: string
@@ -73,6 +77,8 @@ const NUMBER_COL = (v: unknown): string => (v ? (/^\d+$/.test(String(v)) ? `#${v
 /** The list's filters, on the bare command and on `ls`. */
 const filterOptions = (c: Command): Command =>
   c.option('--status <status>', 'Filter: draft | finalized | paid | void')
+    .option('--from <date>', 'Invoice date on or after, YYYY-MM-DD')
+    .option('--to <date>', 'Invoice date on or before, YYYY-MM-DD')
     .option('--payment-status <list>', 'unpaid | partially_paid | paid | not_due (comma-separated)')
     .option('--overdue', 'Owed, with a due date in the past')
     .option('--source <source>', 'local | stripe | manual')
@@ -84,9 +90,11 @@ export function buildInvoiceCommand(deps: InvoiceCliDeps): Command {
   const { http } = deps
   const cli = deps.cliName ?? 'cli'
 
-  type ListOpts = { output: string; status?: string; paymentStatus?: string; overdue?: boolean; source?: string; fiscalStatus?: string; customerId?: string; externalNumber?: string }
+  type ListOpts = { output: string; from?: string; to?: string; status?: string; paymentStatus?: string; overdue?: boolean; source?: string; fiscalStatus?: string; customerId?: string; externalNumber?: string }
   const listInvoices = async (opts: ListOpts) => {
     const params = new URLSearchParams()
+    if (opts.from) params.set('from', opts.from)
+    if (opts.to) params.set('to', opts.to)
     if (opts.status) params.set('status', opts.status)
     if (opts.paymentStatus) params.set('payment_status', opts.paymentStatus)
     if (opts.overdue) params.set('overdue', 'true')
@@ -99,7 +107,8 @@ export function buildInvoiceCommand(deps: InvoiceCliDeps): Command {
     printOutput(res.invoices, opts.output, (wide) => {
       table(res.invoices, [
         { key: 'short_id', label: 'ID' },
-        { key: 'number_text', label: 'NO', fmt: NUMBER_COL },
+        { key: 'display_number', label: 'NO', fmt: NUMBER_COL },
+        { key: 'document_date', label: 'DATE', fmt: (v) => (v as string) ?? '—' },
         { key: 'status', label: 'STATUS' },
         { key: 'payment_status', label: 'PAYMENT', fmt: (v) => (v as string) ?? '' },
         { key: 'customer_name', label: 'CUSTOMER', fmt: (v, r) => (v as string) ?? (r as InvoiceRow).customer_id },
@@ -128,6 +137,8 @@ export function buildInvoiceCommand(deps: InvoiceCliDeps): Command {
         const parent = (this.parent?.opts() ?? {}) as ListOpts
         return listInvoices({
           output: self.output && self.output !== 'table' ? self.output : parent.output ?? 'table',
+          ...(self.from ?? parent.from ? { from: (self.from ?? parent.from) as string } : {}),
+          ...(self.to ?? parent.to ? { to: (self.to ?? parent.to) as string } : {}),
           ...(self.status ?? parent.status ? { status: (self.status ?? parent.status) as string } : {}),
           ...(self.paymentStatus ?? parent.paymentStatus ? { paymentStatus: (self.paymentStatus ?? parent.paymentStatus) as string } : {}),
           ...(self.overdue ?? parent.overdue ? { overdue: true } : {}),
@@ -145,7 +156,7 @@ export function buildInvoiceCommand(deps: InvoiceCliDeps): Command {
       .requiredOption('--customer <ref>', 'Customer id, short_id, or external_id')
       .requiredOption('--currency <cur>', 'ISO-4217 currency (e.g. USD)')
       .requiredOption('--line <spec...>', 'Line "description|qty|unitPrice" (repeatable)')
-      .option('--number <external>', 'A number another system gave it (up to 64 characters): the invoice keeps it and takes none from the series')
+      .option('--number <external>', 'A number another system gave it (up to 64 characters), kept beside the internal number it gets at finalize')
       .action(async (opts: { customer: string; currency: string; line: string[]; number?: string }) => {
         const lines = opts.line.map(parseLine)
         const res = await http.post<{ invoice: InvoiceRow }>('/invoices', {
@@ -170,12 +181,15 @@ export function buildInvoiceCommand(deps: InvoiceCliDeps): Command {
         printOutput(inv, opts.output, () => {
           kv([
             ['id', String(inv['short_id'])],
-            ['number', inv['number_text'] ? NUMBER_COL(inv['number_text']) : '— (draft)'],
+            ['number', inv['number_text'] ? NUMBER_COL(inv['number_text']) : '—'],
             ...(inv['external_number'] ? [['external_number', String(inv['external_number'])] as [string, string]] : []),
             ['status', String(inv['status'])],
             ['customer', String(inv['customer_name'] ?? inv['customer_id'])],
-            ['issued', inv['issued_at'] ? fmtDate(inv['issued_at'] as number) : '—'],
-            ['due', inv['due_at'] ? fmtDate(inv['due_at'] as number) : '—'],
+            ['date', String(inv['document_date'] ?? '—')],
+            ['due', String(inv['due_date'] ?? '—')],
+            ...(inv['paid_date'] ? [['paid on', String(inv['paid_date'])] as [string, string]] : []),
+            ...(inv['void_date'] ? [['voided on', String(inv['void_date'])] as [string, string]] : []),
+            ...(inv['void_reason'] ? [['void reason', String(inv['void_reason'])] as [string, string]] : []),
           ])
           const lines = (inv['lines'] as Array<{ description: string; quantity: number; unit_price_cents: number; amount_cents: number }>) ?? []
           if (lines.length) {
@@ -217,29 +231,37 @@ export function buildInvoiceCommand(deps: InvoiceCliDeps): Command {
   cmd.addCommand(
     new Command('finalize').argument('<ref>')
       .description('Finalize a draft — assigns a number, freezes it (immutable)')
+      .option('--date <date>', 'Invoice date YYYY-MM-DD (default today, UTC)')
       .option('--due <date>', 'Due date YYYY-MM-DD')
-      .option('--number <external>', 'A number another system gave it: it becomes the invoice\'s number and the series does not advance')
-      .action(async (ref: string, opts: { due?: string; number?: string }) => {
+      .option('--number <external>', 'A number another system gave it, kept beside the internal number')
+      .action(async (ref: string, opts: { date?: string; due?: string; number?: string }) => {
         const body: Record<string, unknown> = {}
         if (opts.number) body['external_number'] = opts.number
-        if (opts.due) {
-          const ms = Date.parse(opts.due)
-          if (Number.isNaN(ms)) fatal(`--due is not a valid date: '${opts.due}'`)
-          body['due_at'] = ms
-        }
+        if (opts.date) body['document_date'] = opts.date
+        if (opts.due) body['due_date'] = opts.due
         const res = await http.post<{ invoice: InvoiceRow }>(`/invoices/${ref}/finalize`, body).catch(die)
-        success(`Invoice finalized: ${NUMBER_COL(res.invoice.number_text)}`)
-        kv([['id', res.invoice.short_id], ['number', NUMBER_COL(res.invoice.number_text)], ['total', fmtMoney(res.invoice.total_cents, res.invoice.currency)], ['balance', fmtMoney(res.invoice.balance_cents, res.invoice.currency)]])
+        success(`Invoice finalized: ${NUMBER_COL(res.invoice.display_number)}`)
+        kv([['id', res.invoice.short_id], ['number', NUMBER_COL(res.invoice.number_text)], ['date', res.invoice.document_date ?? '—'], ...(res.invoice.external_number ? [['external_number', res.invoice.external_number] as [string, string]] : []), ['total', fmtMoney(res.invoice.total_cents, res.invoice.currency)], ['balance', fmtMoney(res.invoice.balance_cents, res.invoice.currency)]])
       }),
   )
 
   cmd.addCommand(
     new Command('set-external-number').argument('<ref>', 'id or short_id').argument('<number>', 'the number the other system gave it (up to 64 characters)')
-      .description('Record the portal number of an already finalized or paid invoice, ONCE (needs `invoice.fiscal_update`). A wrong one is not corrected: void and re-issue.')
+      .description('Set or change the portal number of a finalized, paid or void invoice (needs `invoice.fiscal_update`)')
       .action(async (ref: string, number: string) => {
         const res = await http.api<{ invoice: InvoiceRow }>('PUT', `/invoices/${ref}/external-number`, { external_number: number }).catch(die)
         success(`External number set: ${res.invoice.external_number}`)
         kv([['id', res.invoice.short_id], ['status', res.invoice.status], ['number', NUMBER_COL(res.invoice.number_text)], ['external_number', res.invoice.external_number ?? '']])
+      }),
+  )
+
+  cmd.addCommand(
+    new Command('clear-external-number').argument('<ref>', 'id or short_id')
+      .description('Take the portal number off a finalized, paid or void invoice, freeing it (needs `invoice.fiscal_update`)')
+      .action(async (ref: string) => {
+        const res = await http.del<{ invoice: InvoiceRow }>(`/invoices/${ref}/external-number`).catch(die)
+        success('External number cleared.')
+        kv([['id', res.invoice.short_id], ['status', res.invoice.status], ['number', NUMBER_COL(res.invoice.number_text)]])
       }),
   )
 
@@ -249,11 +271,13 @@ export function buildInvoiceCommand(deps: InvoiceCliDeps): Command {
       .requiredOption('--amount <amount>', 'Amount, e.g. 150.00')
       .option('--method <method>', 'e.g. bank, cash, card')
       .option('--ref <reference>', 'External payment reference')
-      .action(async (ref: string, opts: { amount: string; method?: string; ref?: string }) => {
+      .option('--date <date>', 'The day of the payment, YYYY-MM-DD (default today, UTC)')
+      .action(async (ref: string, opts: { amount: string; method?: string; ref?: string; date?: string }) => {
         const res = await http.post<{ invoice: InvoiceRow }>(`/invoices/${ref}/payments`, {
           amount_cents: toCents(opts.amount),
           ...(opts.method ? { method: opts.method } : {}),
           ...(opts.ref ? { reference: opts.ref } : {}),
+          ...(opts.date ? { document_date: opts.date } : {}),
         }).catch(die)
         success(`Payment recorded. Invoice is now ${res.invoice.status}.`)
         kv([['id', res.invoice.short_id], ['paid', fmtMoney(res.invoice.amount_paid_cents, res.invoice.currency)], ['balance', fmtMoney(res.invoice.balance_cents, res.invoice.currency)]])
@@ -264,15 +288,16 @@ export function buildInvoiceCommand(deps: InvoiceCliDeps): Command {
     new Command('void').argument('<ref>')
       .description('Void a finalized invoice')
       .option('--reason <reason>', 'Reason')
-      .action(async (ref: string, opts: { reason?: string }) => {
-        const res = await http.post<{ invoice: InvoiceRow }>(`/invoices/${ref}/void`, { reason: opts.reason ?? '' }).catch(die)
+      .option('--date <date>', 'The day it is voided, YYYY-MM-DD (default today, UTC)')
+      .action(async (ref: string, opts: { reason?: string; date?: string }) => {
+        const res = await http.post<{ invoice: InvoiceRow }>(`/invoices/${ref}/void`, { reason: opts.reason ?? '', ...(opts.date ? { void_date: opts.date } : {}) }).catch(die)
         success(`Invoice voided: ${res.invoice.short_id}`)
       }),
   )
 
-  const showNumbering = (n: { prefix: string; digits: number; yearly: boolean; time_zone: string; next: number; next_text: string } | null) =>
+  const showNumbering = (n: { prefix: string; digits: number; yearly: boolean; next: number; next_text: string } | null) =>
     n
-      ? kv([['prefix', n.prefix], ['digits', String(n.digits)], ['yearly', n.yearly ? 'yes (the counter restarts each year)' : 'no'], ['time_zone', n.time_zone], ['next', `${n.next}  →  ${n.next_text}`]])
+      ? kv([['prefix', n.prefix], ['digits', String(n.digits)], ['yearly', n.yearly ? 'yes (the counter restarts each year)' : 'no'], ['next', `${n.next}  →  ${n.next_text}`]])
       : console.log('No series: invoices are numbered 1, 2, 3.')
   cmd.addCommand(
     new Command('numbering')
@@ -284,15 +309,15 @@ export function buildInvoiceCommand(deps: InvoiceCliDeps): Command {
       })
       .addCommand(
         new Command('set')
-          .description('Set the series: PREFIX (3 uppercase letters or digits) + the issue year + a counter of --digits. Never renumbers a finalized invoice. Needs `invoice.configure`.')
+          .description('Set the series: PREFIX (3 uppercase letters or digits) + the year of the invoice date + a counter of --digits. Never renumbers a finalized invoice. Needs `invoice.configure`.')
           .requiredOption('--prefix <prefix>', '3 uppercase letters or digits, e.g. BSF')
           .requiredOption('--digits <n>', 'Counter width, 1 to 12 (9 for e-Fatura)')
           .option('--yearly', 'The counter restarts each calendar year')
-          .option('--time-zone <zone>', 'IANA name, e.g. Europe/Istanbul: the year follows the issue date there (kept when omitted; UTC if never set)')
+          .option('--time-zone <zone>', 'Deprecated: accepted and ignored')
           .option('--next <n>', 'Continue from this counter (this year\'s, when yearly); it can only go forward')
-          .action(async (opts: { prefix: string; digits: string; yearly?: boolean; timeZone?: string; next?: string }) => {
+          .action(async (opts: { prefix: string; digits: string; yearly?: boolean; next?: string }) => {
             const res = await http.api<{ numbering: Parameters<typeof showNumbering>[0] }>('PUT', '/settings/numbering', {
-              prefix: opts.prefix, digits: Number(opts.digits), yearly: !!opts.yearly, ...(opts.next ? { next: Number(opts.next) } : {}), ...(opts.timeZone ? { time_zone: opts.timeZone } : {}),
+              prefix: opts.prefix, digits: Number(opts.digits), yearly: !!opts.yearly, ...(opts.next ? { next: Number(opts.next) } : {}),
             }).catch(die)
             success('Numbering series set.')
             showNumbering(res.numbering)
@@ -310,18 +335,27 @@ export function buildInvoiceCommand(deps: InvoiceCliDeps): Command {
 
   type TxnRow = {
     id: string; invoice_number: number; customer_name: string | null; customer_id: string
-    kind: string; amount_cents: number; currency: string; method: string | null; reference: string | null; created_at?: number
+    kind: string; amount_cents: number; currency: string; method: string | null; reference: string | null; document_date?: string; created_at?: number
   }
   cmd.addCommand(
     new Command('payments').alias('transactions').argument('[ref]', 'invoice id/short_id (omit for all org transactions)')
       .description('List payments / transactions (the money ledger)')
+      .option('--from <date>', 'Paid on or after, YYYY-MM-DD')
+      .option('--to <date>', 'Paid on or before, YYYY-MM-DD')
       .option(...outputOption())
-      .action(async (ref: string | undefined, opts: { output: string }) => {
-        const path = ref ? `/invoices/${ref}/payments` : '/transactions'
+      .action(async function (this: Command, ref: string | undefined, opts: { output: string; from?: string; to?: string }) {
+        // `--from` / `--to` are the list's options too: commander gives them to whichever command declares them first
+        const parent = (this.parent?.opts() ?? {}) as { from?: string; to?: string }
+        const params = new URLSearchParams()
+        const from = opts.from ?? parent.from
+        const to = opts.to ?? parent.to
+        if (from) params.set('from', from)
+        if (to) params.set('to', to)
+        const path = `${ref ? `/invoices/${ref}/payments` : '/transactions'}${params.size ? `?${params}` : ''}`
         const res = await http.get<{ transactions: TxnRow[] }>(path).catch(die)
         printOutput(res.transactions, opts.output, (wide) => {
           table(res.transactions, [
-            { key: 'created_at', label: 'DATE', fmt: (v) => fmtDate(v as number) },
+            { key: 'document_date', label: 'DATE', fmt: (v) => (v as string) ?? '—' },
             { key: 'invoice_number', label: 'INVOICE', fmt: (v) => (v ? `#${v}` : '—') },
             { key: 'customer_name', label: 'CUSTOMER', fmt: (v, r) => (v as string) ?? (r as TxnRow).customer_id },
             { key: 'kind', label: 'KIND' },

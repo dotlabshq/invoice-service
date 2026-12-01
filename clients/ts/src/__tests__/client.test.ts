@@ -10,7 +10,7 @@ const seen: Array<{ method: string; url: string; org: string | null; auth: strin
 const INVOICE = {
   id: 'i1', short_id: 'sh1', number: 7, status: 'finalized', customer_id: 'c1', customer_name: 'Acme', currency: 'EUR',
   lines: [{ description: 'x', quantity: 2, unit_price_cents: 500, amount_cents: 1000, product_id: null }],
-  subtotal_cents: 1000, total_cents: 1000, amount_paid_cents: 250, balance_cents: 750, issued_at: 5, due_at: null, created_at: 1, updated_at: 2,
+  subtotal_cents: 1000, total_cents: 1000, amount_paid_cents: 250, balance_cents: 750, document_date: '2027-01-05', due_date: null, created_at: 1, updated_at: 2,
 }
 const TXN = { id: 't1', invoice_id: 'i1', invoice_number: 7, customer_id: 'c1', customer_name: 'Acme', kind: 'payment', amount_cents: 250, currency: 'EUR', method: null, reference: 'R', created_at: 3 }
 const f = (async (url: string, init?: RequestInit) => {
@@ -51,7 +51,8 @@ describe('what comes back', () => {
     expect(inv.shortId).toBe('sh1')
     expect(inv.customerName).toBe('Acme')
     expect(inv.balanceCents).toBe(750)
-    expect(inv.dueAt).toBeNull()
+    expect(inv).not.toHaveProperty('dueAt')
+    expect([inv.document_date, inv.due_date]).toEqual(['2027-01-05', null])
     expect(inv.lines[0]!.unitPriceCents).toBe(500)
     expect(inv.lines[0]!.unit_price_cents).toBe(500)
     expect((await c.list())[0]!.createdAt).toBe(1)
@@ -132,6 +133,33 @@ describe('1.1.0: the list filters, the mirror, the fiscal state', () => {
     expect(sent[1]).toEqual({ method: 'PUT', url: 'http://i.test/api/invoices/i1/fiscal', body: { status: 'queued', system: 'gib' } })
     expect(inv.fiscal?.status).toBe('queued')
   })
+  it('2.0: dates go as days, lists take from and to, the external number can be cleared', async () => {
+    const sent: Array<[string, string, unknown]> = []
+    const fetcher = (async (url: string, init?: RequestInit) => {
+      sent.push([init?.method ?? 'GET', url.replace('http://i.test/api', ''), init?.body ? JSON.parse(String(init.body)) : undefined])
+      return new Response(JSON.stringify({ invoice: { lines: [] }, invoices: [], transactions: [] }))
+    }) as unknown as typeof fetch
+    const client = createInvoiceClient({ base_url: 'http://i.test/api', fetch: fetcher })
+    await client.finalize('i1', { document_date: '2027-01-05', due_date: '2027-02-05' })
+    await client.recordPayment('i1', { amount_cents: 1, document_date: '2027-01-06' })
+    await client.void('i1', 'twice', { void_date: '2027-01-07' })
+    await client.void('i1')
+    await client.list({ from: '2027-01-01', to: '2027-01-31' })
+    await client.transactions({ from: '2027-01-01' })
+    await client.invoiceTransactionsPage('i1', { to: '2027-01-31' })
+    await client.clearExternalNumber('i1')
+    expect(sent).toEqual([
+      ['POST', '/invoices/i1/finalize', { document_date: '2027-01-05', due_date: '2027-02-05' }],
+      ['POST', '/invoices/i1/payments', { amount_cents: 1, document_date: '2027-01-06' }],
+      ['POST', '/invoices/i1/void', { reason: 'twice', void_date: '2027-01-07' }],
+      ['POST', '/invoices/i1/void', { reason: '' }],
+      ['GET', '/invoices?from=2027-01-01&to=2027-01-31', undefined],
+      ['GET', '/transactions?from=2027-01-01', undefined],
+      ['GET', '/invoices/i1/payments?to=2027-01-31', undefined],
+      ['DELETE', '/invoices/i1/external-number', undefined],
+    ])
+  })
+
   it('numbering: get, set and clear; list filters by external_number', async () => {
     sent.length = 0
     const h = (async (url: string, init?: RequestInit) => {

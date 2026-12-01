@@ -64,7 +64,7 @@ describe('a subscription invoice, as billing raises it', () => {
   it('a subscription the provider collects is different: its mirror carries the provider\'s tax, total = subtotal + tax', async () => {
     const m = await app.put('/api/invoices/mirror', {
       source: 'stripe', external_ref: { system: 'stripe', id: 'in_tax' }, customer_id: 'cus_1', currency: 'USD',
-      lines: [{ description: 'Starter', quantity: 1, unit_price_cents: 900, amount_cents: 900 }], subtotal_cents: 900, tax_cents: 180, total_cents: 1080, status: 'finalized', issued_at: 1, provider_updated_at: 1,
+      lines: [{ description: 'Starter', quantity: 1, unit_price_cents: 900, amount_cents: 900 }], subtotal_cents: 900, tax_cents: 180, total_cents: 1080, status: 'finalized', document_date: '2026-01-05', provider_updated_at: 1,
     })
     expect((await m.json() as { invoice: Record<string, unknown> }).invoice).toMatchObject({ subtotal_cents: 900, tax_cents: 180, total_cents: 1080 })
   })

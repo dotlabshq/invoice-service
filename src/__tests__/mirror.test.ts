@@ -4,6 +4,7 @@
  * list's filters, the fiscal state and its permission, and old events folding with the new defaults.
  */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
+import { addDays, todayUtc } from '@baseworks/core/document-date'
 import { FoldBase } from '@baseworks/foldbase'
 import { signHs256Jwt } from '@baseworks/auth/jwt'
 import { JWT_SECRET, bootTestFoldBase, fakeOrgService, makeServiceToken, makeTestApp, makeToken, newOrgId, type TestFoldBase } from './setup.js'
@@ -29,7 +30,7 @@ const DOC = (o: J = {}) => ({
   source: 'stripe', external_ref: { system: 'stripe', id: 'in_1', number: 'ABCD-0001', url: 'https://stripe.test/i/1', pdf_url: 'https://stripe.test/i/1.pdf', account_id: 'acct_1', livemode: false },
   customer_id: 'cus_1', currency: 'USD',
   lines: [{ description: 'Starter', quantity: 1, unit_price_cents: 900, amount_cents: 900 }],
-  subtotal_cents: 900, tax_cents: 90, total_cents: 990, status: 'finalized', issued_at: 1000, due_at: 5000, provider_updated_at: 100, ...o,
+  subtotal_cents: 900, tax_cents: 90, total_cents: 990, status: 'finalized', document_date: '2026-01-05', due_date: '2026-02-05', provider_updated_at: 100, ...o,
 })
 const mirror = (o: J = {}) => app.app.fetch(new Request('http://localhost/api/invoices/mirror', {
   method: 'PUT', headers: { Authorization: `Bearer ${makeToken('u-ada')}`, 'Content-Type': 'application/json', 'X-Org-Id': orgId }, body: JSON.stringify(DOC(o)),
@@ -39,9 +40,9 @@ const put = (path: string, body: unknown, o?: Parameters<App['post']>[2]) => app
 }))
 const LINES = [{ description: 'Postgres', quantity: 2, unit_price_cents: 4900 }]
 const local = async (o: J = {}) => (await json(await app.post('/api/invoices', { customer_id: 'cus_1', currency: 'EUR', lines: LINES, ...o }))).invoice as J
-const finalized = async (o: J = {}, due?: number) => {
+const finalized = async (o: J = {}, due?: string) => {
   const inv = await local(o)
-  await app.post(`/api/invoices/${inv.id}/finalize`, due ? { due_at: due } : {})
+  await app.post(`/api/invoices/${inv.id}/finalize`, due ? { due_date: due } : {})
   return inv.id as string
 }
 const get = async (id: string) => (await json(await app.get(`/api/invoices/${id}`))).invoice as J
@@ -54,7 +55,7 @@ describe('the mirror upsert', () => {
     expect(body.created).toBe(true)
     expect(body.invoice).toMatchObject({
       source: 'stripe', number: null, status: 'finalized', customer_id: 'cus_1', customer_name: 'Acme GmbH', currency: 'USD',
-      subtotal_cents: 900, tax_cents: 90, total_cents: 990, amount_paid_cents: 0, balance_cents: 990, issued_at: 1000, due_at: 5000, payment_status: 'unpaid', fiscal: null, metadata: {},
+      subtotal_cents: 900, tax_cents: 90, total_cents: 990, amount_paid_cents: 0, balance_cents: 990, document_date: '2026-01-05', due_date: '2026-02-05', paid_date: null, void_date: null, display_number: null, payment_status: 'unpaid', fiscal: null, metadata: {},
     })
     expect(body.invoice.external_refs).toEqual([DOC().external_ref])
     expect(body.invoice.lines[0]).toEqual({ description: 'Starter', quantity: 1, unit_price_cents: 900, amount_cents: 900, product_id: null })
@@ -63,7 +64,7 @@ describe('the mirror upsert', () => {
 
   it('replaces by (system, external id): one invoice, the new state', async () => {
     const first = await json(await mirror())
-    const second = await json(await mirror({ status: 'paid', paid_at: 3000, provider_updated_at: 200, metadata: { plan: 'starter' }, tax_cents: 100, total_cents: 1000 }))
+    const second = await json(await mirror({ status: 'paid', paid_date: '2026-01-08', provider_updated_at: 200, metadata: { plan: 'starter' }, tax_cents: 100, total_cents: 1000 }))
     expect(second.created).toBe(false)
     expect(second.invoice.id).toBe(first.invoice.id)
     expect(second.invoice).toMatchObject({ status: 'paid', payment_status: 'paid', tax_cents: 100, total_cents: 1000, metadata: { plan: 'starter' }, short_id: first.invoice.short_id, created_at: first.invoice.created_at })
@@ -75,16 +76,16 @@ describe('the mirror upsert', () => {
   })
 
   it('ignores a stale document, and writes nothing for an identical one', async () => {
-    await mirror({ provider_updated_at: 200, status: 'paid', paid_at: 9 })
+    await mirror({ provider_updated_at: 200, status: 'paid', paid_date: '2026-01-09' })
     const n = (await events()).length
     const stale = await json(await mirror({ provider_updated_at: 100, status: 'finalized' }))
     expect(stale).toMatchObject({ created: false, stale: true })
     expect(stale.invoice.status).toBe('paid')
     expect((await events()).length).toBe(n)
-    await mirror({ provider_updated_at: 200, status: 'paid', paid_at: 9 }) // the same again
+    await mirror({ provider_updated_at: 200, status: 'paid', paid_date: '2026-01-09' }) // the same again
     expect((await events()).length).toBe(n)
     // the same time with a different document does replace (the provider's clock has a second's resolution)
-    expect((await json(await mirror({ provider_updated_at: 200, status: 'paid', paid_at: 9, tax_cents: 1 }))).invoice.tax_cents).toBe(1)
+    expect((await json(await mirror({ provider_updated_at: 200, status: 'paid', paid_date: '2026-01-09', tax_cents: 1 }))).invoice.tax_cents).toBe(1)
   })
 
   it('a racing pair of upserts makes one invoice', async () => {
@@ -106,7 +107,7 @@ describe('the mirror upsert', () => {
   })
 
   it('a void document is void; a source of local is a 422; an unknown customer a 404; a document of another source clashes', async () => {
-    expect((await json(await mirror({ status: 'void', voided_at: 7 }))).invoice).toMatchObject({ status: 'void', payment_status: 'not_due' })
+    expect((await json(await mirror({ status: 'void', void_date: '2026-01-07' }))).invoice).toMatchObject({ status: 'void', payment_status: 'not_due' })
     const local422 = await mirror({ source: 'local', external_ref: { system: 'x', id: '1' } })
     expect(local422.status).toBe(422)
     expect((await json(local422)).error).toBe('invalid_source')
@@ -174,14 +175,14 @@ describe('a mirror is read-only through the API', () => {
     // a later replace by the provider keeps what the entries say
     const again = await json(await mirror({ provider_updated_at: 300 }))
     expect(again.invoice).toMatchObject({ status: 'paid', amount_paid_cents: 990 })
-    expect((await get(id)).payments).toEqual([{ payment_id: 'pay_1', amount_cents: 990, currency: 'USD', method: 'stripe', reference: 'pi_1', paid_at: expect.any(Number) }])
+    expect((await get(id)).payments).toEqual([{ payment_id: 'pay_1', amount_cents: 990, currency: 'USD', method: 'stripe', reference: 'pi_1', document_date: expect.any(String), created_at: expect.any(Number) }])
   })
 
   it('a payment may arrive before the provider says paid, and after: the same result', async () => {
     const a = (await json(await mirror({ external_ref: { system: 'stripe', id: 'in_a' } }))).invoice.id as string
     await app.post(`/api/invoices/${a}/payments`, { amount_cents: 990, payment_id: 'pay_a' })
-    await mirror({ external_ref: { system: 'stripe', id: 'in_a' }, status: 'paid', paid_at: 5, provider_updated_at: 200 })
-    const b = (await json(await mirror({ external_ref: { system: 'stripe', id: 'in_b' }, status: 'paid', paid_at: 5 }))).invoice.id as string
+    await mirror({ external_ref: { system: 'stripe', id: 'in_a' }, status: 'paid', paid_date: '2026-01-06', provider_updated_at: 200 })
+    const b = (await json(await mirror({ external_ref: { system: 'stripe', id: 'in_b' }, status: 'paid', paid_date: '2026-01-06' }))).invoice.id as string
     expect((await get(b))).toMatchObject({ status: 'paid', amount_paid_cents: 0, balance_cents: 0 }) // paid before its payment is linked
     await app.post(`/api/invoices/${b}/payments`, { amount_cents: 990, payment_id: 'pay_b' })
     for (const id of [a, b]) expect(await get(id)).toMatchObject({ status: 'paid', amount_paid_cents: 990, balance_cents: 0, payment_status: 'paid' })
@@ -253,7 +254,7 @@ describe('payment_id is the idempotency key', () => {
 describe('payment_status and the list', () => {
   /** one of each: draft, unpaid, partially paid, paid, void, overdue, a stripe mirror (unpaid, paid) and a manual one */
   async function seed() {
-    const past = Date.now() - 86_400_000, future = Date.now() + 86_400_000
+    const past = addDays(todayUtc(), -1), future = addDays(todayUtc(), 1)
     const ids: Record<string, string> = {}
     ids['draft'] = (await local()).id
     ids['unpaid'] = await finalized({}, future)
@@ -263,9 +264,9 @@ describe('payment_status and the list', () => {
     ids['overdue'] = await finalized({}, past)
     ids['overdue_partial'] = await finalized({}, past); await app.post(`/api/invoices/${ids['overdue_partial']}/payments`, { amount_cents: 100 })
     ids['overdue_paid'] = await finalized({}, past); await app.post(`/api/invoices/${ids['overdue_paid']}/payments`, { amount_cents: 9800 })
-    ids['s_unpaid'] = (await json(await mirror({ external_ref: { system: 'stripe', id: 'in_u' }, due_at: past }))).invoice.id
-    ids['s_paid'] = (await json(await mirror({ external_ref: { system: 'stripe', id: 'in_p' }, status: 'paid', paid_at: 1 }))).invoice.id
-    ids['manual'] = (await json(await mirror({ source: 'manual', external_ref: { system: 'paper', id: '7' }, due_at: future }))).invoice.id
+    ids['s_unpaid'] = (await json(await mirror({ external_ref: { system: 'stripe', id: 'in_u' }, due_date: past }))).invoice.id
+    ids['s_paid'] = (await json(await mirror({ external_ref: { system: 'stripe', id: 'in_p' }, status: 'paid', paid_date: '2026-01-06' }))).invoice.id
+    ids['manual'] = (await json(await mirror({ source: 'manual', external_ref: { system: 'paper', id: '7' }, due_date: future }))).invoice.id
     return ids
   }
   const list = async (qs = '') => (await json(await app.get(`/api/invoices${qs ? `?${qs}` : ''}`))).invoices as J[]
@@ -424,7 +425,7 @@ describe('old events fold with the new defaults', () => {
     expect(inv).toMatchObject({
       source: 'local', external_refs: [], metadata: {}, tax_cents: 0, fiscal: null, number: 1, status: 'finalized', amount_paid_cents: 200, balance_cents: 300, payment_status: 'partially_paid',
     })
-    expect(inv.payments).toEqual([{ payment_id: expect.any(String), amount_cents: 200, currency: 'EUR', method: 'bank', reference: 'old-ref', paid_at: 3 }])
+    expect(inv.payments).toEqual([{ payment_id: expect.any(String), amount_cents: 200, currency: 'EUR', method: 'bank', reference: 'old-ref', document_date: '1970-01-01', created_at: 3 }])
     // and the new verbs work on it: a payment_id payment, a fiscal state, the filters
     expect((await app.post(`/api/invoices/${id}/payments`, { amount_cents: 300, payment_id: 'pay_new' })).status).toBe(200)
     expect((await put(`/invoices/${id}/fiscal`, { status: 'queued' })).status).toBe(200)

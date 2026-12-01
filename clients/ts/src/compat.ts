@@ -5,15 +5,14 @@
  *
  *   - answers: each old name is put back on the object as a non-enumerable getter of the snake_case
  *     field, so `invoice.totalCents` still reads while `JSON.stringify` and `toEqual` see only the
- *     snake_case object;
+ *     snake_case object (`issuedAt` / `dueAt` went in 2.0 with the fields they read);
  *   - requests: old input names are renamed to snake_case before they are sent. The new name wins
  *     when both are given.
  */
 
 const INVOICE: Record<string, string> = {
   shortId: 'short_id', customerId: 'customer_id', customerName: 'customer_name', subtotalCents: 'subtotal_cents',
-  totalCents: 'total_cents', amountPaidCents: 'amount_paid_cents', balanceCents: 'balance_cents', issuedAt: 'issued_at',
-  dueAt: 'due_at', createdAt: 'created_at', updatedAt: 'updated_at',
+  totalCents: 'total_cents', amountPaidCents: 'amount_paid_cents', balanceCents: 'balance_cents', createdAt: 'created_at', updatedAt: 'updated_at',
 }
 const LINE: Record<string, string> = { unitPriceCents: 'unit_price_cents', amountCents: 'amount_cents', productId: 'product_id' }
 const TRANSACTION: Record<string, string> = {

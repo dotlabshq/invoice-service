@@ -12,6 +12,8 @@ import type {
   UpdateInvoiceInput,
   FinalizeInvoiceInput,
   RecordPaymentInput,
+  VoidInvoiceInput,
+  DocumentDateRangeInput,
 } from './types.js'
 
 export type {
@@ -45,6 +47,9 @@ export type {
   UpdateInvoiceInput,
   FinalizeInvoiceInput,
   RecordPaymentInput,
+  VoidInvoiceInput,
+  DocumentDateRangeInput,
+  DocumentDate,
 } from './types.js'
 
 export interface InvoiceClientOptions {
@@ -153,6 +158,8 @@ export class InvoiceClient {
   /** One page and `next_offset` (null on the last page): pass it back as `offset` to read on. */
   async listPage(opts: ListInvoicesOptions = {}): Promise<{ invoices: Invoice[]; next_offset?: number | null }> {
     const q = new URLSearchParams()
+    if (opts.from !== undefined) q.set('from', opts.from)
+    if (opts.to !== undefined) q.set('to', opts.to)
     if (opts.limit !== undefined) q.set('limit', String(opts.limit))
     if (opts.offset !== undefined) q.set('offset', String(opts.offset))
     if (opts.status) q.set('status', opts.status)
@@ -204,12 +211,17 @@ export class InvoiceClient {
     return oldNamesOnInvoice(invoice)
   }
   /**
-   * Record the number another system gave an invoice that is already finalized or paid (the e-Arşiv / GİB portal's).
-   * Once: the same number again changes nothing, another one is `409 external_number_set`. Needs `invoice.fiscal_update`.
-   * A draft is `409 use_update`.
+   * Set or change the number another system gave an issued invoice (finalized, paid or void; the e-Arşiv / GİB portal's).
+   * The same number again changes nothing; one another invoice holds is `409 external_number_taken`. A draft is
+   * `409 use_update`. Needs `invoice.fiscal_update`.
    */
   async setExternalNumber(ref: string, external_number: string): Promise<Invoice> {
     const { invoice } = await this.api<{ invoice: Invoice }>('PUT', `/invoices/${ref}/external-number`, { external_number })
+    return oldNamesOnInvoice(invoice)
+  }
+  /** Take the external number off an issued invoice, which frees it for another. Needs `invoice.fiscal_update`. */
+  async clearExternalNumber(ref: string): Promise<Invoice> {
+    const { invoice } = await this.api<{ invoice: Invoice }>('DELETE', `/invoices/${ref}/external-number`)
     return oldNamesOnInvoice(invoice)
   }
   async finalize(ref: string, input: FinalizeInvoiceInput = {}): Promise<Invoice> {
@@ -220,25 +232,28 @@ export class InvoiceClient {
     const { invoice } = await this.api<{ invoice: Invoice }>('POST', `/invoices/${ref}/payments`, newNamesOnPayment(input))
     return oldNamesOnInvoice(invoice)
   }
-  async void(ref: string, reason?: string): Promise<Invoice> {
-    const { invoice } = await this.api<{ invoice: Invoice }>('POST', `/invoices/${ref}/void`, { reason: reason ?? '' })
+  /** `void_date` defaults to today (UTC) server-side. */
+  async void(ref: string, reason?: string, input: VoidInvoiceInput = {}): Promise<Invoice> {
+    const { invoice } = await this.api<{ invoice: Invoice }>('POST', `/invoices/${ref}/void`, { reason: reason ?? '', ...(input.void_date !== undefined ? { void_date: input.void_date } : {}) })
     return oldNamesOnInvoice(invoice)
   }
 
   // ── transactions (the payment ledger) ───────────────────────────────────────
 
-  /** All transactions for the org, newest first. */
-  async transactions(opts: { limit?: number; offset?: number } = {}): Promise<Transaction[]> {
+  /** All transactions for the org, newest first by (document_date, created_at, id). */
+  async transactions(opts: TransactionListOptions = {}): Promise<Transaction[]> {
     return (await this.transactionsPage(opts)).transactions
   }
 
   /** One page of the organization's transactions and `next_offset` (null on the last page). */
-  transactionsPage(opts: { limit?: number; offset?: number } = {}): Promise<{ transactions: Transaction[]; next_offset?: number | null }> {
+  transactionsPage(opts: TransactionListOptions = {}): Promise<{ transactions: Transaction[]; next_offset?: number | null }> {
     return this.transactionList('/transactions', opts)
   }
 
-  private async transactionList(path: string, opts: { limit?: number; offset?: number }): Promise<{ transactions: Transaction[]; next_offset?: number | null }> {
+  private async transactionList(path: string, opts: TransactionListOptions): Promise<{ transactions: Transaction[]; next_offset?: number | null }> {
     const q = new URLSearchParams()
+    if (opts.from !== undefined) q.set('from', opts.from)
+    if (opts.to !== undefined) q.set('to', opts.to)
     if (opts.limit !== undefined) q.set('limit', String(opts.limit))
     if (opts.offset !== undefined) q.set('offset', String(opts.offset))
     const qs = q.toString()
@@ -252,10 +267,12 @@ export class InvoiceClient {
   }
 
   /** One page of an invoice's transactions and `next_offset` (null on the last page). */
-  invoiceTransactionsPage(ref: string, opts: { limit?: number; offset?: number } = {}): Promise<{ transactions: Transaction[]; next_offset?: number | null }> {
+  invoiceTransactionsPage(ref: string, opts: TransactionListOptions = {}): Promise<{ transactions: Transaction[]; next_offset?: number | null }> {
     return this.transactionList(`/invoices/${ref}/payments`, opts)
   }
 }
+
+export type TransactionListOptions = DocumentDateRangeInput & { limit?: number; offset?: number }
 
 /** Factory used by the SDK capability registry. */
 export function createInvoiceClient(opts: InvoiceClientOptions): InvoiceClient {
