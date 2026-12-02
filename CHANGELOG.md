@@ -16,6 +16,22 @@ first and deploy the service before its callers; treat it as one-way.
 - **Breaking:** every local invoice takes an internal number at finalize, also with an external number;
   `409 date_before_series`; no future `document_date`; the external number can be changed and cleared (also on void
   invoices; `DELETE /invoices/:ref/external-number`) and is unique among all invoices that hold one.
+- **Review fixes (still 2.0.0, never published):**
+  - claims are fenced: a finalize or an external-number set confirms its claims right before it writes, so a claim taken over
+    after its lease ran out cannot write (`409 claim_lost`); a failed or refused write gives its external number back at once;
+  - invoices finalized by 1.2.x with an external number (`number` 0) answer `number_text: null`, `display_number` is the
+    external number as it is now;
+  - `PUT /invoices/:ref/external-number { external_number, from_invoice_id }` moves a number from a void invoice in one
+    operation (an event on each side; a draft's change is kept as `previous_external_number`); client, CLI
+    (`--from-invoice`) and MCP (`from_invoice_id`) take it;
+  - a payment's `document_date` or a `void_date` before the invoice's is `400 date_before_invoice`, a `due_date` before
+    `document_date` is `400 due_before_document_date` (mirrors exempt);
+  - `payments` of an invoice are read in full (was cut at 500); `PUT /settings/numbering` takes `year`;
+  - a source scan (`d6-source-scan.test.ts`) fails if business code reads `created_at` or the clock to decide a period, a
+    number or a balance; the MCP descriptions of finalize, payment and void say what an omitted day means.
+  - Kept as decided: a mirror requires `document_date`; a void mirror without `void_date` keeps none; legacy rows are read
+    as UTC days (Istanbul invoices finalized between 00:00 and 03:00 local show the day before); duplicate external numbers on
+    void / replacement pairs from 1.2.x remain; no rollback to 1.2.x after 2.0 has written.
 - `from` / `to` on the invoice and transaction lists; both ordered by (`document_date`, `created_at`, `id`).
 - Client `clearExternalNumber`, `void(ref, reason, { void_date })`; CLI `clear-external-number`, `--date`, `--from`,
   `--to`; MCP tool `invoice_clear_external_number` (12 tools). Depends on `@baseworks/core` ^0.6.0.

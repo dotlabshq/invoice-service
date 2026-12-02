@@ -157,6 +157,24 @@ describe('through a real MCP client', () => {
     expect(seen).toEqual([])
   })
 
+  it('2.0 review: move and year are passed on; the date tools say what an omitted day means', async () => {
+    const seen: unknown[][] = []
+    const c = await session({ clients: () => ({ invoice: {
+      setExternalNumber: async (...a: unknown[]) => { seen.push(['set', ...a]); return { lines: [] } },
+      setNumbering: async (...a: unknown[]) => { seen.push(['numbering', ...a]); return {} },
+    } }) } as never)
+    await c.callTool({ name: 'invoice_set_external_number', arguments: { ref: 'i2', external_number: 'N-1', from_invoice_id: 'i1' } })
+    await c.callTool({ name: 'invoice_set_external_number', arguments: { ref: 'i2', external_number: 'N-2' } })
+    await c.callTool({ name: 'invoice_configure_numbering', arguments: { prefix: 'BSF', digits: 9, yearly: true, next: 500, year: 2025 } })
+    expect(seen).toEqual([['set', 'i2', 'N-1', { from_invoice_id: 'i1' }], ['set', 'i2', 'N-2', {}], ['numbering', { prefix: 'BSF', digits: 9, yearly: true, next: 500, year: 2025 }]])
+    expect(await refused(c, 'invoice_configure_numbering', { prefix: 'BSF', digits: 9, yearly: true, year: 0 })).toBeTruthy()
+    const d = Object.fromEntries(invoiceTools().map((t) => [t.name, t.description]))
+    for (const n of ['invoice_finalize', 'invoice_record_payment', 'invoice_void']) {
+      expect(d[n], n).toMatch(/send the day the user means: omitted, it is today in UTC, which is yesterday in Türkiye between 00:00 and 03:00/)
+    }
+    expect(d['invoice_set_external_number']).toMatch(/from_invoice_id/)
+  })
+
   it('record_payment: payment_id is passed on', async () => {
     const c = await session()
     await c.callTool({ name: 'invoice_record_payment', arguments: { ref: 'i1', amount_cents: 5, payment_id: 'pay_1' } })

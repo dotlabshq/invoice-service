@@ -88,16 +88,34 @@ on `PUT /settings/numbering` is accepted and **ignored**.
 - **Numbers and dates rise together**: a finalize whose `document_date` is before the latest numbered invoice of the same
   series is `409 date_before_series`. A series that already holds a future-dated invoice refuses until that day.
 - **A `document_date` or `void_date` is never in the future** (UTC). Before, `issued_at` could be.
+- **Dates keep their order between documents**: a payment's `document_date` or a `void_date` before the invoice's
+  `document_date` is `400 date_before_invoice`, and a `due_date` before the `document_date` is
+  `400 due_before_document_date`. A mirror is exempt: it holds the provider's facts as they came.
 - **The year of a number is the year of `document_date`**; no time zone. A caller that wants its own calendar day sends it:
   the default is today in UTC.
 - **The external number is not set once any more**: `PUT` changes it, `DELETE` clears it, on finalized, paid and **void**
   invoices (`409 void` and `409 external_number_set` are gone from that route). A Stripe mirror stays refused.
-- **It is unique among the invoices that hold one, void ones included**: to move it, clear it first.
+- **It is unique among the invoices that hold one, void ones included**: to move it, clear it first, or send
+  `from_invoice_id` (below) and it moves in one operation.
+- **An invoice finalized by 1.2.x with an external number** (`number` 0) answers `number: null` and `number_text: null`
+  (before, `number_text` held the external number); `display_number` is its external number as it is now, or null.
+- **A claim that outlived its lease is fenced**: a finalize or a set whose number was taken over while it waited is
+  `409 claim_lost` (retry), and writes nothing. A finalize that fails gives its external number back at once.
+- **`PUT /settings/numbering` takes `year`** (a yearly series): which year's counter `next` applies to; default the
+  current year (UTC). `next: 500, year: 2025` continues the 2025 series without touching 2026.
+- **Every payment of an invoice is read** (`payments` is no longer cut at 500).
 - **A mirror needs a `document_date`** (or the deprecated `issued_at`).
 - **Lists** take `from` / `to` and are ordered newest first by (`document_date`, `created_at`, `id`), no longer by creation
   time; drafts come first and are left out by a window.
 - **Overdue** is a due date before today (UTC); before, an instant before now.
 - `api_version` in the manifest is `2.0`.
+
+### Kept as they are (decided in review)
+
+A mirror requires a `document_date` (the provider always has one: no "today" default). A void mirror without `void_date`
+keeps none. Legacy rows are read as UTC days (an Istanbul invoice finalized between 00:00 and 03:00 local shows the day
+before). Duplicate external numbers on void / replacement pairs from 1.2.x remain until one is cleared. There is no
+rollback to 1.2.x after 2.0 has written.
 
 ### Deploy
 
@@ -187,6 +205,10 @@ Two numbers with two names.
   **Changing the series never renumbers a finalized invoice.**
 - **Numbers and dates rise together** inside a series: a finalize dated before its latest numbered invoice is
   `409 date_before_series` (with `latest_invoice_id`, `latest_number_text`, `latest_document_date`).
+- **Fenced.** A claim holds for 10 seconds, and a write can outlive that. So right before it writes, a finalize (or a set of
+  an external number) confirms each claim it holds by appending to the claim's stream at the version it claimed: if
+  another writer took the claim over, that append is refused and the write does not happen (`409 claim_lost`). A refused or
+  failed write gives back the number and the external number it held.
 - **Gap-free and race-free.** The next counter is read from what has been finalized, and two finalizes that pick the same
   counter are told apart by a claim: a stream of its own written at expected version, so only one wins and the other looks
   again. A claim is given back when its finalize fails. A process that dies between the two leaves a claim that expires after
@@ -203,12 +225,18 @@ Two numbers with two names.
 `PUT /invoices/:ref/external-number` `{ external_number }` sets or changes it; `DELETE` clears it. Both need
 `invoice.fiscal_update`; `PATCH` stays closed on an issued invoice.
 
+- **Moving**: `PUT /invoices/:ref/external-number { external_number, from_invoice_id }` takes the number from a **void**
+  invoice (`from_invoice_id`: id or short id) and puts it on this one under one claim, so nobody can take it in between.
+  One event on each side: `InvoiceExternalNumberCleared { previous, moved_to }` on the void one and
+  `InvoiceExternalNumberSet { external_number, previous, moved_from }` here, each with the actor. `409 from_not_void`,
+  `409 from_number_mismatch`, `400 bad_move`. A draft's changed external number is kept in its `InvoiceUpdated` event as
+  `previous_external_number`.
 - On a **finalized, paid or void** invoice that is not a Stripe mirror (a hand-entered `manual` document takes it too, as
   before). `409 use_update` for a draft, `409 mirrored` for a `stripe` mirror.
 - The same number again, or clearing none, answers `200` and writes nothing.
 - A number is **moved** by clearing it where it is, then setting it on the other (a void invoice and its replacement).
-- Events `InvoiceExternalNumberSet { external_number, previous, at }` and `InvoiceExternalNumberCleared { previous, at }`,
-  with the actor.
+- Events `InvoiceExternalNumberSet { external_number, previous, moved_from?, at }` and
+  `InvoiceExternalNumberCleared { previous, moved_to?, at }`, with the actor.
 
 ## Writes decide on the version they write
 

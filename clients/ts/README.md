@@ -85,6 +85,7 @@ The full list of renamed fields and changed rules is in the [service README](../
 - Send days. `issued_at` / `due_at` (finalize) and `issued_at` / `due_at` / `paid_at` / `voided_at` (mirror) are still
   accepted for this release, never together with the new names; `time_zone` is accepted and ignored.
 - `number` is now set on every local invoice, also with an external number: print `display_number`.
+- A payment or void dated before the invoice, or a `due_date` before `document_date`, is `400`; a finalize or set that lost its claim while waiting is `409 claim_lost` (retry).
 - `finalize` can refuse with `409 date_before_series`; an external number can be changed, cleared, and is unique even
   against void invoices.
 - Needs **invoice-service 2.0** and `@baseworks/core` ^0.6.0.
@@ -98,17 +99,19 @@ await invoices.transactions({ from: '2026-07-01' })
 
 await invoices.setExternalNumber(id, 'GIB2026000000002')            // set or change; needs invoice.fiscal_update
 await invoices.clearExternalNumber(id)                              // frees it
+await invoices.setExternalNumber(id, 'GIB2026000000002', { from_invoice_id: voidId })   // MOVE it from a void invoice, in one operation
 
 await invoices.getNumbering()   // null (plain 1, 2, 3) or { prefix, digits, yearly, next, next_text, updated_at }
 await invoices.setNumbering({ prefix: 'BSF', digits: 9, yearly: true, next: 148 })   // needs invoice.configure; never renumbers
+// `year: 2025` says which year's counter `next` applies to (yearly only; default the current year, UTC)
 await invoices.clearNumbering()
 // invoice.number / number_text (internal), invoice.external_number, invoice.display_number
 ```
 
 CLI: `invoices --from <date> --to <date>`; `invoices finalize <ref> --date <date> --due <date> --number <external>`;
 `invoices pay <ref> --amount 9.90 --date <date>`; `invoices void <ref> --date <date>`; `invoices payments [<ref>] --from <date>`;
-`invoices set-external-number <ref> <number>`; `invoices clear-external-number <ref>`;
-`invoices numbering set --prefix BSF --digits 9 --yearly --next 148`, `invoices numbering clear`. The NO column shows
+`invoices set-external-number <ref> <number> [--from-invoice <void invoice>]`; `invoices clear-external-number <ref>`;
+`invoices numbering set --prefix BSF --digits 9 --yearly --next 148 [--year 2025]`, `invoices numbering clear`. The NO column shows
 `display_number`, DATE the `document_date`.
 
 ### Deprecated names

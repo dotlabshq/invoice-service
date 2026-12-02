@@ -1,7 +1,7 @@
 import { type FoldBase, FoldBaseError } from '@baseworks/foldbase'
 import { InvoiceEvents, TransactionEvents } from '@baseworks/invoice/events'
 import type { EmitAudit } from '@baseworks/auth/principal'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { FISCAL_STATUSES, NumberingEvents, type FiscalStatus } from '@baseworks/invoice/events'
 import type {
   ExternalRef,
@@ -188,7 +188,9 @@ interface Derived { paid_date?: DocumentDate | null; void_date?: DocumentDate | 
 function toInvoice(r: InvoiceRow, derived: Derived = {}): InvoiceDto {
   const paid = r.status === 'paid'
   const voided = r.status === 'void'
-  const number_text = r.number_text || (r.number > 0 ? String(r.number) : null)
+  // An invoice finalized by 1.2.x with an external number has `number` 0 and held that number as its `number_text`: it has
+  // no internal number, so it answers none, and `display_number` is its external number as it is now (or none).
+  const number_text = r.number > 0 ? r.number_text || String(r.number) : null
   return {
     id: r.id,
     short_id: r.short_id,
@@ -241,7 +243,12 @@ export function checkMetadata(m: Metadata): Metadata {
 
 export type Store = ReturnType<typeof createStore>
 
-export function createStore(fb: FoldBase) {
+export interface StoreOptions {
+  /** How long a claim holds a number before another writer may take it over. Tests shorten it. */
+  claim_lease_ms?: number
+}
+
+export function createStore(fb: FoldBase, options: StoreOptions = {}) {
   const scoped = (orgId: string) => {
     const t = fb.withTenant(orgId)
     return {
@@ -414,7 +421,7 @@ export function createStore(fb: FoldBase) {
   }
 
   async function paymentsOf(orgId: string, invoice_id: string): Promise<InvoicePayment[]> {
-    const rows = await transactionRows(orgId, both({ invoice_id: { eq: invoice_id } }, { kind: { eq: 'payment' } }), {}, 500)
+    const rows = await transactionRows(orgId, both({ invoice_id: { eq: invoice_id } }, { kind: { eq: 'payment' } }), {}, Number.MAX_SAFE_INTEGER)
     return rows.reverse().map((t) => ({
       payment_id: t.payment_id || t.id,
       amount_cents: t.amount_cents,
@@ -441,7 +448,8 @@ export function createStore(fb: FoldBase) {
     const now = Date.now()
     const external_number = checkExternalNumber(input.external_number)
     const metadata = JSON.stringify(checkMetadata(input.metadata ?? {})) // before the claim: a refused write leaves none
-    if (external_number) await claimExternalNumber(orgId, external_number, id, 0, audit)
+    const ext = external_number ? await claimExternalNumber(orgId, external_number, id, 0, audit) : undefined
+    try {
     await invoices.emit(id, 0, 'InvoiceDrafted', {
       customer_id: input.customer_id,
       customer_name: input.customer_name,
@@ -455,6 +463,10 @@ export function createStore(fb: FoldBase) {
       external_number,
       at: now,
     }, audit)
+    } catch (e) {
+      if (ext) await releaseExternal(orgId, external_number, id, ext.claim_id, audit)
+      throw e
+    }
     return (await getInvoice(orgId, id))!
   }
 
@@ -466,7 +478,9 @@ export function createStore(fb: FoldBase) {
     const priced = patch.lines ? priceLines(patch.lines) : { lines: parseLines(row.lines), subtotal_cents: row.subtotal_cents }
     const external_number = patch.external_number === undefined ? (row.external_number ?? '') : checkExternalNumber(patch.external_number ?? undefined)
     const metadata = patch.metadata !== undefined ? JSON.stringify(checkMetadata(patch.metadata)) : (row.metadata ?? '{}')
-    if (external_number && external_number !== (row.external_number ?? '')) await claimExternalNumber(orgId, external_number, row.id, expected, audit)
+    const changed = external_number !== (row.external_number ?? '')
+    const ext = external_number && changed ? await claimExternalNumber(orgId, external_number, row.id, expected, audit) : undefined
+    try {
     await invoices.emit(row.id, expected, 'InvoiceUpdated', {
       customer_id: patch.customer_id ?? row.customer_id,
       customer_name: patch.customer_name ?? row.customer_name,
@@ -475,8 +489,13 @@ export function createStore(fb: FoldBase) {
       total_cents: priced.subtotal_cents,
       metadata,
       external_number,
+      ...(changed ? { previous_external_number: row.external_number ?? '' } : {}),
       at: Date.now(),
-    }, audit).catch(throwIfConflict)
+    }, audit)
+    } catch (e) {
+      if (ext) await releaseExternal(orgId, external_number, row.id, ext.claim_id, audit)
+      return throwIfConflict(e)
+    }
     return (await getInvoice(orgId, row.id))!
   }
 
@@ -488,7 +507,9 @@ export function createStore(fb: FoldBase) {
   // written at expected version, which only one writer wins. The loser looks again. A claim is given back when the finalize
   // that took it fails; one left behind by a crash expires after CLAIM_LEASE_MS and then no one is waiting for it.
 
-  const CLAIM_LEASE_MS = 10_000
+  const CLAIM_LEASE_MS = options.claim_lease_ms ?? 10_000
+  /** A claim, or its confirmation: whoever wrote the last one of these holds the stream. */
+  const isClaim = (type: string | undefined) => type === 'NumberClaimed' || type === 'NumberConfirmed' || type === 'ExternalNumberClaimed' || type === 'ExternalNumberConfirmed'
   const claimPause = (ms: number) => new Promise((r) => setTimeout(r, ms))
   const counterStream = (key: string, n: number) => `num-${createHash('sha256').update(`${key}\u0000${n}`).digest('hex').slice(0, 40)}`
   const externalStream = (ext: string) => `ext-${createHash('sha256').update(ext).digest('hex').slice(0, 40)}`
@@ -578,7 +599,11 @@ export function createStore(fb: FoldBase) {
     const { numbering } = scoped(orgId)
     const now = Date.now()
     const candidate: Settings = { prefix: input.prefix, digits: input.digits, yearly: input.yearly, next: 1, next_key: '', at: now }
-    const key = keyOf(candidate, todayUtc())
+    // `year`: which year's series `next` applies to (a yearly series has one counter per year). Default: this one, UTC.
+    if (input.year !== undefined && (!input.yearly || !Number.isInteger(input.year) || input.year < 1 || input.year > 9999)) {
+      throw new StoreError(400, 'bad_numbering', 'year is a whole number from 1 to 9999, for a yearly series')
+    }
+    const key = keyOf(candidate, input.year === undefined ? todayUtc() : parseDocumentDate(`${String(input.year).padStart(4, '0')}-01-01`))
     const issued = await highest(orgId, key)
     if (input.next !== undefined && input.next <= issued) {
       throw new StoreError(409, 'next_behind', `The series ${key} has already issued ${issued}: next must be above it`)
@@ -606,15 +631,17 @@ export function createStore(fb: FoldBase) {
   }
 
   /** Take the next counter of a series for one invoice. The caller gives it back with `releaseNumber` if its finalize fails. */
-  async function claimNumber(orgId: string, s: Settings | null, key: string, invoice_id: string, audit: Audit): Promise<number> {
+  async function claimNumber(orgId: string, s: Settings | null, key: string, invoice_id: string, audit: Audit): Promise<{ n: number; version: number; claim_id: string }> {
     const { numbering, q } = scoped(orgId)
+    const claim_id = randomUUID()
     const until = Date.now() + CLAIM_LEASE_MS + 2_000
     while (Date.now() < until) {
       const n = await counterFor(orgId, s, key)
       if (s && n >= 10 ** s.digits) throw new StoreError(409, 'series_exhausted', `The series ${key} has used all its ${s.digits}-digit numbers`)
       const stream = counterStream(key, n)
       const { version, last } = await lastEvent(orgId, stream)
-      if (last?.type === 'NumberClaimed' && last.payload['invoice_id'] !== invoice_id) {
+      // another writer's claim: another invoice's, or a concurrent write of this one (a claim from before 2.0 has no id: its invoice's)
+      if (isClaim(last?.type) && (last!.payload['invoice_id'] !== invoice_id || last!.payload['claim_id'] !== undefined)) {
         const holder = (await q.query<InvoiceRow>('invoices', { where: { id: { eq: String(last.payload['invoice_id']) } }, limit: 1 })).rows[0]
         const finalized = !!holder && holder.status !== 'draft'
         // it finalized with this very number: the counter moves on at the next look
@@ -624,8 +651,8 @@ export function createStore(fb: FoldBase) {
         // a claim nobody finished and nobody holds any more: taken over
       }
       try {
-        await numbering.emit(stream, version, 'NumberClaimed', { invoice_id, series_key: key, number: n, at: Date.now() }, audit)
-        return n
+        await numbering.emit(stream, version, 'NumberClaimed', { invoice_id, series_key: key, number: n, claim_id, at: Date.now() }, audit)
+        return { n, version: version + 1, claim_id }
       } catch (e) {
         if (!(e instanceof FoldBaseError && e.status === 409)) throw e
       }
@@ -633,13 +660,43 @@ export function createStore(fb: FoldBase) {
     throw new StoreError(409, 'conflict', 'Another finalize is taking the next number right now — retry')
   }
 
-  async function releaseNumber(orgId: string, key: string, n: number, invoice_id: string, audit: Audit): Promise<void> {
+  async function releaseNumber(orgId: string, key: string, n: number, invoice_id: string, claim_id: string, audit: Audit): Promise<void> {
     try {
       const { numbering } = scoped(orgId)
       const stream = counterStream(key, n)
       const { version, last } = await lastEvent(orgId, stream)
-      if (last?.type === 'NumberClaimed' && last.payload['invoice_id'] === invoice_id) {
+      if (isClaim(last?.type) && last!.payload['invoice_id'] === invoice_id && last!.payload['claim_id'] === claim_id) {
         await numbering.emit(stream, version, 'NumberReleased', { invoice_id, at: Date.now() }, audit)
+      }
+    } catch { /* a claim left behind expires on its own */ }
+  }
+
+  /**
+   * The fence. A claim holds for CLAIM_LEASE_MS, and a write that has waited, or been slow, can outlive it: another writer
+   * then takes the claim over. So right before the write a claim is for, the claim is confirmed by appending to its stream at
+   * the version the claim left it at. If anyone has written to the stream since, that append is refused, the claim was
+   * lost, and the write does not happen (`409 claim_lost`; the caller gives back what it still holds). A confirmed claim
+   * is a fresh lease, so a takeover cannot slip in between the confirmation and the write.
+   */
+  async function confirm(orgId: string, stream: string, version: number, type: 'NumberConfirmed' | 'ExternalNumberConfirmed', payload: Record<string, unknown>, audit: Audit): Promise<void> {
+    try {
+      await scoped(orgId).numbering.emit(stream, version, type as never, payload as never, audit)
+    } catch (e) {
+      if (e instanceof FoldBaseError && e.status === 409) throw new StoreError(409, 'claim_lost', 'The number was taken over by another write while this one was working — retry')
+      throw e
+    }
+  }
+  const confirmNumber = (orgId: string, key: string, c: { n: number; version: number; claim_id: string }, invoice_id: string, audit: Audit) =>
+    confirm(orgId, counterStream(key, c.n), c.version, 'NumberConfirmed', { invoice_id, series_key: key, number: c.n, claim_id: c.claim_id, at: Date.now() }, audit)
+  const confirmExternal = (orgId: string, external_number: string, c: { version: number; invoice_version: number; claim_id: string }, invoice_id: string, audit: Audit) =>
+    confirm(orgId, externalStream(external_number), c.version, 'ExternalNumberConfirmed', { external_number, invoice_id, invoice_version: c.invoice_version, claim_id: c.claim_id, at: Date.now() }, audit)
+
+  async function releaseExternal(orgId: string, external_number: string, invoice_id: string, claim_id: string, audit: Audit): Promise<void> {
+    try {
+      const stream = externalStream(external_number)
+      const { version, last } = await lastEvent(orgId, stream)
+      if (isClaim(last?.type) && last!.payload['invoice_id'] === invoice_id && last!.payload['claim_id'] === claim_id) {
+        await scoped(orgId).numbering.emit(stream, version, 'ExternalNumberReleased', { external_number, invoice_id, at: Date.now() }, audit)
       }
     } catch { /* a claim left behind expires on its own */ }
   }
@@ -662,33 +719,41 @@ export function createStore(fb: FoldBase) {
    */
   const taken = (external_number: string) => new StoreError(409, 'external_number_taken', `Another invoice already has the number ${external_number}`)
 
-  async function claimExternalNumber(orgId: string, external_number: string, invoice_id: string, invoice_version: number, audit: Audit): Promise<void> {
+  /** `moving_from`: a void invoice that holds the number and is giving it up in the same operation. */
+  async function claimExternalNumber(orgId: string, external_number: string, invoice_id: string, invoice_version: number, audit: Audit, moving_from?: string): Promise<{ version: number; invoice_version: number; claim_id: string }> {
     const { numbering, q, version: versionOf } = scoped(orgId)
+    const claim_id = randomUUID()
     const stream = externalStream(external_number)
     const until = Date.now() + CLAIM_LEASE_MS + 2_000
     while (Date.now() < until) {
       const { version, last } = await lastEvent(orgId, stream)
-      if (last?.type === 'ExternalNumberClaimed') {
+      if (isClaim(last?.type)) {
         const holder_id = String(last.payload['invoice_id'])
         const claimed_at = last.payload['invoice_version'] as number | undefined
-        if (holder_id === invoice_id) {
+        // a claim of this invoice made before 2.0 has no id and is read as this writer's own; one with an id is another write of it
+        const own = holder_id === invoice_id && last!.payload['claim_id'] === undefined
+        const same_invoice = holder_id === invoice_id
+        if (own) {
           // a later write of this same invoice has the claim: this one is behind and its emit would be refused anyway
           if (claimed_at !== undefined && claimed_at > invoice_version) throw new StoreError(409, 'conflict', 'Invoice changed concurrently — retry')
         } else {
           // the version first, then the row, as loadForWrite does
           const holder_version = await versionOf(holder_id)
           const holder = (await q.query<InvoiceRow>('invoices', { where: { id: { eq: holder_id } }, limit: 1 })).rows[0]
-          if (holder && holder.external_number === external_number) throw taken(external_number)
+          if (holder && holder.external_number === external_number && holder.id !== moving_from) {
+            if (same_invoice) throw new StoreError(409, 'conflict', 'Invoice changed concurrently — retry')
+            throw taken(external_number)
+          }
           // a claim written before 1.2.1 says no version: it is in flight only while its invoice is not there
           const in_flight = claimed_at === undefined ? !holder : holder_version <= claimed_at
           if (in_flight && Date.now() - Number(last.payload['at'] ?? 0) < CLAIM_LEASE_MS) { await claimPause(15); continue }
         }
       }
-      const others = await q.query<InvoiceRow>('invoices', { where: both({ external_number: { eq: external_number } }, { id: { ne: invoice_id } }) as never, limit: 1 })
+      const others = await q.query<InvoiceRow>('invoices', { where: both({ external_number: { eq: external_number } }, { id: { ne: invoice_id } }, ...(moving_from ? [{ id: { ne: moving_from } }] : [])) as never, limit: 1 })
       if (others.rows[0]) throw taken(external_number)
       try {
-        await numbering.emit(stream, version, 'ExternalNumberClaimed', { external_number, invoice_id, invoice_version, at: Date.now() }, audit)
-        return
+        await numbering.emit(stream, version, 'ExternalNumberClaimed', { external_number, invoice_id, invoice_version, claim_id, at: Date.now() }, audit)
+        return { version: version + 1, invoice_version, claim_id }
       } catch (e) {
         if (!(e instanceof FoldBaseError && e.status === 409)) throw e
       }
@@ -708,15 +773,45 @@ export function createStore(fb: FoldBase) {
    * finalized, paid or void one. This is fiscal identity, so it has its own route and permission; editing an issued
    * invoice stays closed. `number`, `number_text` and the series are not touched. The event carries what it was.
    */
-  async function setExternalNumber(orgId: string, ref: string, value: string, audit: Audit): Promise<InvoiceDto> {
+  async function setExternalNumber(orgId: string, ref: string, value: string, audit: Audit, opts: { from_invoice_id?: string } = {}): Promise<InvoiceDto> {
     const { row, expected } = await loadForWrite(orgId, ref)
     checkExternalTarget(row, 'setting an external number')
     const external_number = checkExternalNumber(value)
     if (!external_number) throw new StoreError(400, 'bad_external_number', 'external_number is required')
     const previous = row.external_number ?? ''
-    if (previous === external_number) return (await getInvoice(orgId, row.id))!
-    await claimExternalNumber(orgId, external_number, row.id, expected, audit)
-    await scoped(orgId).invoices.emit(row.id, expected, 'InvoiceExternalNumberSet', { external_number, previous, at: Date.now() }, audit).catch(throwIfConflict)
+    if (previous === external_number && !opts.from_invoice_id) return (await getInvoice(orgId, row.id))!
+    const { invoices } = scoped(orgId)
+
+    // A move: the number leaves a void invoice and arrives here under one claim, so nobody can take it in between.
+    let source: { row: InvoiceRow; expected: number } | undefined
+    if (opts.from_invoice_id) {
+      source = await loadForWrite(orgId, opts.from_invoice_id)
+      if (source.row.id === row.id) throw new StoreError(400, 'bad_move', 'from_invoice_id is another invoice')
+      if (previous === external_number) return (await getInvoice(orgId, row.id))! // already moved: a retry changes nothing
+      checkExternalTarget(source.row, 'moving an external number')
+      if (source.row.status !== 'void') throw new StoreError(409, 'from_not_void', 'A number is moved from a void invoice: void the invoice first, or clear its number')
+      if ((source.row.external_number ?? '') !== external_number) throw new StoreError(409, 'from_number_mismatch', `The invoice ${opts.from_invoice_id} does not hold the number ${external_number}`)
+    }
+
+    const claim = await claimExternalNumber(orgId, external_number, row.id, expected, audit, source?.row.id)
+    try {
+      await confirmExternal(orgId, external_number, claim, row.id, audit)
+      if (source) {
+        await invoices.emit(source.row.id, source.expected, 'InvoiceExternalNumberCleared', { previous: external_number, moved_to: row.id, at: Date.now() }, audit).catch(throwIfConflict)
+        try {
+          await invoices.emit(row.id, expected, 'InvoiceExternalNumberSet', { external_number, previous, moved_from: source.row.id, at: Date.now() }, audit)
+        } catch (e) {
+          // the number left the void invoice and did not arrive: give it back there
+          await invoices.emit(source.row.id, source.expected + 1, 'InvoiceExternalNumberSet', { external_number, previous: '', at: Date.now() }, audit).catch(() => undefined)
+          throw e
+        }
+      } else {
+        await invoices.emit(row.id, expected, 'InvoiceExternalNumberSet', { external_number, previous, at: Date.now() }, audit)
+      }
+    } catch (e) {
+      await releaseExternal(orgId, external_number, row.id, claim.claim_id, audit)
+      return throwIfConflict(e)
+    }
     return (await getInvoice(orgId, row.id))!
   }
 
@@ -747,18 +842,26 @@ export function createStore(fb: FoldBase) {
     const external_number = given || had
     const document_date = resolveDocumentDate(input.document_date)
     const due_date = input.due_date === undefined ? undefined : parseDocumentDate(input.due_date)
+    if (due_date && compareDocumentDate(due_date, document_date) < 0) {
+      throw new StoreError(400, 'due_before_document_date', `due_date ${due_date} is before the document_date ${document_date}`)
+    }
     const s = await settingsOf(orgId)
     const series_key = keyOf(s, document_date)
     // asked before anything is claimed, so a refusal leaves nothing behind
     await checkDateInSeries(orgId, series_key, document_date)
-    if (external_number && external_number !== had) await claimExternalNumber(orgId, external_number, row.id, expected, audit)
-    const number = await claimNumber(orgId, s, series_key, row.id, audit)
+    let ext: { version: number; invoice_version: number; claim_id: string } | undefined
+    let num: { n: number; version: number; claim_id: string } | undefined
     try {
+      if (external_number && external_number !== had) ext = await claimExternalNumber(orgId, external_number, row.id, expected, audit)
+      num = await claimNumber(orgId, s, series_key, row.id, audit)
       // and again with the number held: every lower one is finalized by now, so a finalize racing this one is seen
       await checkDateInSeries(orgId, series_key, document_date)
+      // the fence: both claims are still ours, or this write does not happen
+      if (ext) await confirmExternal(orgId, external_number, ext, row.id, audit)
+      await confirmNumber(orgId, series_key, num, row.id, audit)
       await invoices.emit(row.id, expected, 'InvoiceFinalized', {
-        number,
-        number_text: textOf(s, document_date, number),
+        number: num.n,
+        number_text: textOf(s, document_date, num.n),
         series_key,
         external_number,
         lines: JSON.stringify(lines), // the snapshot, in snake_case whichever release wrote the draft
@@ -769,8 +872,9 @@ export function createStore(fb: FoldBase) {
         at: Date.now(),
       }, audit)
     } catch (e) {
-      // not finalized: the number goes back, so the series has no hole
-      await releaseNumber(orgId, series_key, number, row.id, audit)
+      // not finalized: both numbers go back (what is still ours), so the series has no hole and the number is free
+      if (num) await releaseNumber(orgId, series_key, num.n, row.id, num.claim_id, audit)
+      if (ext) await releaseExternal(orgId, external_number, row.id, ext.claim_id, audit)
       return throwIfConflict(e)
     }
     return (await getInvoice(orgId, row.id))!
@@ -787,6 +891,11 @@ export function createStore(fb: FoldBase) {
       throw new StoreError(400, 'bad_amount', 'amount_cents must be a positive integer')
     }
     const document_date = resolveDocumentDate(input.document_date)
+    // A payment is not dated before its invoice. A mirror is the provider's facts, whatever order they came in.
+    const invoice_date = documentDateOf(row)
+    if (!mirrored && invoice_date && compareDocumentDate(document_date, invoice_date) < 0) {
+      throw new StoreError(400, 'date_before_invoice', `The payment's document_date ${document_date} is before the invoice's ${invoice_date}`)
+    }
 
     if (input.payment_id) {
       // The same payment_id twice changes nothing. The transaction of a payment_id has an id made from it, so two racing
@@ -870,8 +979,8 @@ export function createStore(fb: FoldBase) {
   async function healPayment(orgId: string, id: string, input: RecordPaymentInput, entry: TransactionRow, audit: Audit): Promise<InvoiceDto | null> {
     const { invoices, q } = scoped(orgId)
     const { row, expected } = await loadForWrite(orgId, id)
-    const all = await q.query<TransactionRow>('transactions', { where: { and: [{ invoice_id: { eq: row.id } }, { kind: { eq: 'payment' } }] } as never, limit: 1000 })
-    const ledger = all.rows.reduce((n, t) => n + t.amount_cents, 0)
+    const all = await take<TransactionRow>(orgId, 'transactions', both({ invoice_id: { eq: row.id } }, { kind: { eq: 'payment' } }), ['-created_at', '-id'], Number.MAX_SAFE_INTEGER)
+    const ledger = all.reduce((n, t) => n + t.amount_cents, 0)
     if (row.amount_paid_cents < ledger) {
       const amount_paid_cents = ledger
       const status = (amount_paid_cents >= row.total_cents || row.status === 'paid' ? 'paid' : 'finalized') as 'paid' | 'finalized'
@@ -924,6 +1033,10 @@ export function createStore(fb: FoldBase) {
     if (row.status === 'paid') throw new StoreError(409, 'already_paid', 'Cannot void a paid invoice')
     if (row.amount_paid_cents > 0) throw new StoreError(409, 'has_payments', 'Cannot void an invoice with recorded payments')
     const void_date = resolveDocumentDate(input.void_date)
+    const invoice_date = documentDateOf(row)
+    if (invoice_date && compareDocumentDate(void_date, invoice_date) < 0) {
+      throw new StoreError(400, 'date_before_invoice', `The void_date ${void_date} is before the invoice's document_date ${invoice_date}`)
+    }
     await invoices.emit(row.id, expected, 'InvoiceVoided', { reason: input.reason ?? '', void_date, at: Date.now() }, audit).catch(throwIfConflict)
     return (await getInvoice(orgId, row.id))!
   }

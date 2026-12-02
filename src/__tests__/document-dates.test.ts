@@ -135,7 +135,7 @@ describe('finalize, pay, void', () => {
   })
 
   it('overdue is a due date before today', async () => {
-    const late = await issue({ due_date: addDays(today, -1) })
+    const late = await issue({ document_date: addDays(today, -5), due_date: addDays(today, -1) })
     await issue({ due_date: today })
     await issue()
     expect((await list('overdue=true')).map((i) => i.id)).toEqual([late.id])

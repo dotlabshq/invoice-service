@@ -42,7 +42,7 @@ const LINES = [{ description: 'Postgres', quantity: 2, unit_price_cents: 4900 }]
 const local = async (o: J = {}) => (await json(await app.post('/api/invoices', { customer_id: 'cus_1', currency: 'EUR', lines: LINES, ...o }))).invoice as J
 const finalized = async (o: J = {}, due?: string) => {
   const inv = await local(o)
-  await app.post(`/api/invoices/${inv.id}/finalize`, due ? { due_date: due } : {})
+  await app.post(`/api/invoices/${inv.id}/finalize`, { document_date: addDays(todayUtc(), -5), ...(due ? { due_date: due } : {}) })
   return inv.id as string
 }
 const get = async (id: string) => (await json(await app.get(`/api/invoices/${id}`))).invoice as J

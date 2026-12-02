@@ -44,8 +44,8 @@ const onError = (err: Error, c: Context) => {
  * test hands one in). `customersBaseUrl` is customers-service (invoices reference a customer, resolved + validated
  * on create/update).
  */
-export function createApp(fb: FoldBase, orgBaseUrl: string, customersBaseUrl: string, opts: { org?: OrgAccess } = {}): Hono {
-  const store = createStore(fb)
+export function createApp(fb: FoldBase, orgBaseUrl: string, customersBaseUrl: string, opts: { org?: OrgAccess; claim_lease_ms?: number } = {}): Hono {
+  const store = createStore(fb, opts.claim_lease_ms === undefined ? {} : { claim_lease_ms: opts.claim_lease_ms })
   const org = opts.org ?? orgAccess(orgBaseUrl)
   const app = new Hono()
 

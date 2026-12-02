@@ -187,6 +187,10 @@ describe('dtab invoices (numbers)', () => {
     await run(['invoices', 'ls', '--from', '2027-01-01'])
     await run(['invoices', 'payments', '--from', '2027-01-01', '--to', '2027-01-31'])
     await run(['invoices', 'clear-external-number', 'i1'])
+    server.use(http.put(`${TEST_BASE}/invoices/:ref/external-number`, async ({ request }) => { sent.push(['PUT', new URL(request.url).pathname, await request.json()]); return HttpResponse.json({ invoice: FINAL }) }))
+    await run(['invoices', 'set-external-number', 'i2', 'N-1', '--from-invoice', 'i1'])
+    server.use(http.put(`${TEST_BASE}/settings/numbering`, async ({ request }) => { sent.push(['PUT', new URL(request.url).pathname, await request.json()]); return HttpResponse.json({ numbering: { prefix: 'BSF', digits: 9, yearly: true, next: 500, next_text: 'x', updated_at: 1 } }) }))
+    await run(['invoices', 'numbering', 'set', '--prefix', 'BSF', '--digits', '9', '--yearly', '--next', '500', '--year', '2025'])
     expect(sent).toEqual([
       ['POST', '/invoices/i1/finalize', { document_date: '2027-01-05', due_date: '2027-02-05' }],
       ['POST', '/invoices/i1/payments', { amount_cents: 100, document_date: '2027-01-06' }],
@@ -195,6 +199,8 @@ describe('dtab invoices (numbers)', () => {
       ['GET', '/invoices?from=2027-01-01', undefined],
       ['GET', '/transactions?from=2027-01-01&to=2027-01-31', undefined],
       ['DELETE', '/invoices/i1/external-number', undefined],
+      ['PUT', '/invoices/i2/external-number', { external_number: 'N-1', from_invoice_id: 'i1' }],
+      ['PUT', '/settings/numbering', { prefix: 'BSF', digits: 9, yearly: true, next: 500, year: 2025 }],
     ])
   })
 

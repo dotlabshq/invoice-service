@@ -214,9 +214,11 @@ export class InvoiceClient {
    * Set or change the number another system gave an issued invoice (finalized, paid or void; the e-Arşiv / GİB portal's).
    * The same number again changes nothing; one another invoice holds is `409 external_number_taken`. A draft is
    * `409 use_update`. Needs `invoice.fiscal_update`.
+   * `from_invoice_id` MOVES the number from that void invoice to this one in one operation (nobody can take it in between;
+   * `409 from_not_void`, `409 from_number_mismatch`).
    */
-  async setExternalNumber(ref: string, external_number: string): Promise<Invoice> {
-    const { invoice } = await this.api<{ invoice: Invoice }>('PUT', `/invoices/${ref}/external-number`, { external_number })
+  async setExternalNumber(ref: string, external_number: string, opts: { from_invoice_id?: string } = {}): Promise<Invoice> {
+    const { invoice } = await this.api<{ invoice: Invoice }>('PUT', `/invoices/${ref}/external-number`, { external_number, ...(opts.from_invoice_id ? { from_invoice_id: opts.from_invoice_id } : {}) })
     return oldNamesOnInvoice(invoice)
   }
   /** Take the external number off an issued invoice, which frees it for another. Needs `invoice.fiscal_update`. */

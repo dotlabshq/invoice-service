@@ -148,6 +148,9 @@ describe('1.1.0: the list filters, the mirror, the fiscal state', () => {
     await client.transactions({ from: '2027-01-01' })
     await client.invoiceTransactionsPage('i1', { to: '2027-01-31' })
     await client.clearExternalNumber('i1')
+    await client.setExternalNumber('i2', 'N-1', { from_invoice_id: 'i1' })
+    await client.setExternalNumber('i2', 'N-2')
+    await client.setNumbering({ prefix: 'BSF', digits: 9, yearly: true, next: 500, year: 2025 })
     expect(sent).toEqual([
       ['POST', '/invoices/i1/finalize', { document_date: '2027-01-05', due_date: '2027-02-05' }],
       ['POST', '/invoices/i1/payments', { amount_cents: 1, document_date: '2027-01-06' }],
@@ -157,6 +160,9 @@ describe('1.1.0: the list filters, the mirror, the fiscal state', () => {
       ['GET', '/transactions?from=2027-01-01', undefined],
       ['GET', '/invoices/i1/payments?to=2027-01-31', undefined],
       ['DELETE', '/invoices/i1/external-number', undefined],
+      ['PUT', '/invoices/i2/external-number', { external_number: 'N-1', from_invoice_id: 'i1' }],
+      ['PUT', '/invoices/i2/external-number', { external_number: 'N-2' }],
+      ['PUT', '/settings/numbering', { prefix: 'BSF', digits: 9, yearly: true, next: 500, year: 2025 }],
     ])
   })
 

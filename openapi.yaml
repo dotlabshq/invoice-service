@@ -219,6 +219,7 @@ paths:
                 yearly: { type: boolean }
                 time_zone: { type: string, deprecated: true, description: Accepted and ignored since 2.0. }
                 next: { type: integer, minimum: 1 }
+                year: { type: integer, minimum: 1, maximum: 9999, description: "Yearly series only: which year's counter `next` applies to. Default the current year (UTC)." }
       responses:
         "200":
           description: The series
@@ -323,6 +324,7 @@ paths:
               type: object
               required: [external_number]
               properties:
+                from_invoice_id: { type: string, description: "MOVE the number: the void invoice (id or short id) that holds it now. It leaves that one and arrives on this one in a single operation, with an event on each side." }
                 external_number: { type: string, minLength: 1, maxLength: 64, description: "No leading or trailing spaces. Unique among the invoices that hold one, void ones included." }
       responses:
         "200":
@@ -333,10 +335,10 @@ paths:
                 type: object
                 properties:
                   invoice: { $ref: "#/components/schemas/Invoice" }
-        "400": { description: "bad_external_number, or an invalid body" }
+        "400": { description: "bad_external_number, bad_move, or an invalid body" }
         "403": { description: forbidden — `invoice.fiscal_update` is missing }
         "404": { description: not_found }
-        "409": { description: "use_update (a draft), mirrored (a stripe mirror), external_number_taken, or conflict (retry)" }
+        "409": { description: "use_update (a draft), mirrored (a stripe mirror), external_number_taken, from_not_void, from_number_mismatch, claim_lost or conflict (retry)" }
     delete:
       tags: [invoices]
       summary: Take the external number off an issued invoice
@@ -438,8 +440,8 @@ paths:
                 type: object
                 properties:
                   invoice: { $ref: "#/components/schemas/Invoice" }
-        "400": { description: "A date that is not a day or is in the future, or an old and a new name together" }
-        "409": { description: "not_draft, mirrored, date_before_series (with latest_invoice_id, latest_number_text, latest_document_date), external_number_taken, or series_exhausted" }
+        "400": { description: "A date that is not a day or is in the future, a due_date before the document_date (due_before_document_date), or an old and a new name together" }
+        "409": { description: "not_draft, mirrored, claim_lost (retry), date_before_series (with latest_invoice_id, latest_number_text, latest_document_date), external_number_taken, or series_exhausted" }
 
   /invoices/{ref}/payments:
     parameters:
@@ -500,6 +502,7 @@ paths:
                 type: object
                 properties:
                   invoice: { $ref: "#/components/schemas/Invoice" }
+        "400": { description: "date_before_invoice: the payment's document_date is before the invoice's (not for a mirror)" }
         "409": { description: "not_finalized, or voided" }
 
   /invoices/{ref}/void:
@@ -530,6 +533,7 @@ paths:
                 type: object
                 properties:
                   invoice: { $ref: "#/components/schemas/Invoice" }
+        "400": { description: "date_before_invoice: void_date is before the invoice's document_date" }
         "409": { description: "not_finalized, already_void, or already_paid" }
 
   /transactions:

@@ -47,8 +47,8 @@ const FinalizeSchema = z.object({
   due_at: z.number().int().optional(),
   external_number: z.string().min(1).max(64).optional(),
 })
-const ExternalNumberSchema = z.object({ external_number: z.string().min(1).max(64) })
-const NumberingSchema = z.object({ prefix: z.string(), digits: z.number().int(), yearly: z.boolean(), next: z.number().int().optional(), time_zone: z.unknown().optional() /* before 2.0: accepted, ignored */ })
+const ExternalNumberSchema = z.object({ external_number: z.string().min(1).max(64), from_invoice_id: z.string().min(1).optional() })
+const NumberingSchema = z.object({ prefix: z.string(), digits: z.number().int(), yearly: z.boolean(), next: z.number().int().optional(), year: z.number().int().optional(), time_zone: z.unknown().optional() /* before 2.0: accepted, ignored */ })
 const PaymentSchema = z.object({ amount_cents: z.number().int().positive(), method: z.string().optional(), reference: z.string().optional(), payment_id: z.string().min(1).max(200).optional(), document_date: documentDate(z) })
 const VoidSchema = z.object({ reason: z.string().optional(), void_date: documentDate(z) })
 
@@ -305,7 +305,7 @@ export function invoicesRouter(store: Store, orgBaseUrl: string, org: OrgAccess,
   // The number another system gave an invoice already issued: set or changed here, taken off with DELETE. Fiscal
   // identity: it takes the fiscal permission, and editing an issued invoice stays closed.
   app.put('/invoices/:ref/external-number', permit(org, 'invoice.fiscal_update'), zValidator('json', ExternalNumberSchema), async (c) => {
-    const invoice = await store.setExternalNumber(orgOf(c), c.req.param('ref'), c.req.valid('json').external_number, auditOf(c, { org_id: orgOf(c) })).catch(fail)
+    const invoice = await store.setExternalNumber(orgOf(c), c.req.param('ref'), c.req.valid('json').external_number, auditOf(c, { org_id: orgOf(c) }), c.req.valid('json').from_invoice_id ? { from_invoice_id: c.req.valid('json').from_invoice_id as string } : {}).catch(fail)
     return c.json({ invoice })
   })
 

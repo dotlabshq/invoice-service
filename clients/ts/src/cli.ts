@@ -247,9 +247,10 @@ export function buildInvoiceCommand(deps: InvoiceCliDeps): Command {
 
   cmd.addCommand(
     new Command('set-external-number').argument('<ref>', 'id or short_id').argument('<number>', 'the number the other system gave it (up to 64 characters)')
+      .option('--from-invoice <invoice>', 'MOVE the number from this VOID invoice (id or short_id) to <ref>, in one operation')
       .description('Set or change the portal number of a finalized, paid or void invoice (needs `invoice.fiscal_update`)')
-      .action(async (ref: string, number: string) => {
-        const res = await http.api<{ invoice: InvoiceRow }>('PUT', `/invoices/${ref}/external-number`, { external_number: number }).catch(die)
+      .action(async (ref: string, number: string, opts: { fromInvoice?: string }) => {
+        const res = await http.api<{ invoice: InvoiceRow }>('PUT', `/invoices/${ref}/external-number`, { external_number: number, ...(opts.fromInvoice ? { from_invoice_id: opts.fromInvoice } : {}) }).catch(die)
         success(`External number set: ${res.invoice.external_number}`)
         kv([['id', res.invoice.short_id], ['status', res.invoice.status], ['number', NUMBER_COL(res.invoice.number_text)], ['external_number', res.invoice.external_number ?? '']])
       }),
@@ -315,9 +316,10 @@ export function buildInvoiceCommand(deps: InvoiceCliDeps): Command {
           .option('--yearly', 'The counter restarts each calendar year')
           .option('--time-zone <zone>', 'Deprecated: accepted and ignored')
           .option('--next <n>', 'Continue from this counter (this year\'s, when yearly); it can only go forward')
-          .action(async (opts: { prefix: string; digits: string; yearly?: boolean; next?: string }) => {
+          .option('--year <year>', 'Which year\'s series --next applies to (yearly only; default the current year, UTC)')
+          .action(async (opts: { prefix: string; digits: string; yearly?: boolean; next?: string; year?: string }) => {
             const res = await http.api<{ numbering: Parameters<typeof showNumbering>[0] }>('PUT', '/settings/numbering', {
-              prefix: opts.prefix, digits: Number(opts.digits), yearly: !!opts.yearly, ...(opts.next ? { next: Number(opts.next) } : {}),
+              prefix: opts.prefix, digits: Number(opts.digits), yearly: !!opts.yearly, ...(opts.next ? { next: Number(opts.next) } : {}), ...(opts.year ? { year: Number(opts.year) } : {}),
             }).catch(die)
             success('Numbering series set.')
             showNumbering(res.numbering)

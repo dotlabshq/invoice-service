@@ -177,7 +177,7 @@ export function invoiceTools(): McpTool<InvoiceMcpClients>[] {
       title: 'Finalize an invoice',
       description:
         'Issues a draft: it gets the next internal number of the organization\'s series (see invoice_numbering for what that reads like), always; its lines and totals are frozen for good, and it becomes owed. WRITES, and it cannot be undone (only voided). ' +
-        'Ask the user to confirm before you do it. `document_date` is the invoice date (default today, UTC; not in the future) and decides the year and series of the number: a date before the latest numbered invoice of that series is refused (`date_before_series`, naming it). `due_date` is optional. ' +
+        'Ask the user to confirm before you do it. `document_date` is the invoice date: send the day the user means: omitted, it is today in UTC, which is yesterday in Türkiye between 00:00 and 03:00. It is never in the future and decides the year and series of the number: a date before the latest numbered invoice of that series is refused (`date_before_series`, naming it). `due_date` is optional and not before `document_date`. ' +
         'If another system already numbered it, give `external_number`: it is kept beside the internal number and shown as the `display_number`. Only a draft can be finalized: otherwise `not_draft`.',
       input: z.object({
         ref: REF,
@@ -200,12 +200,16 @@ export function invoiceTools(): McpTool<InvoiceMcpClients>[] {
       title: 'Set or change the portal number',
       description:
         'Sets or CHANGES the number another system (the e-Arşiv / GİB portal, say) gave an invoice that is already finalized, paid or void, and returns the invoice. WRITES; every change is kept on record with the previous value. ' +
-        'It needs the fiscal permission (`invoice.fiscal_update`). Ask the user to confirm the number first. The same number again changes nothing; a number another invoice holds (a void one included) is `external_number_taken`: to move it, take it off that one first (invoice_clear_external_number). ' +
+        'It needs the fiscal permission (`invoice.fiscal_update`). Ask the user to confirm the number first. The same number again changes nothing; a number another invoice holds (a void one included) is `external_number_taken`: to move it from a void invoice give `from_invoice_id` (one operation), or take it off that one first (invoice_clear_external_number). ' +
         'The invoice\'s internal `number` and `number_text` never change; `display_number` shows the external one. A draft is `use_update` (give `external_number` on invoice_finalize instead), a Stripe mirror `mirrored`.',
-      input: z.object({ ref: REF, external_number: z.string().min(1).max(64).describe('The number exactly as the other system printed it, up to 64 characters, no leading or trailing spaces.') }),
+      input: z.object({
+        ref: REF,
+        external_number: z.string().min(1).max(64).describe('The number exactly as the other system printed it, up to 64 characters, no leading or trailing spaces.'),
+        from_invoice_id: z.string().min(1).optional().describe('To MOVE the number: the VOID invoice that holds it now (its id or short id). The number leaves it and arrives on `ref` in one operation, so nobody can take it in between. Both changes are recorded.'),
+      }),
       access: 'write',
       permission: 'invoice.fiscal_update',
-      run: async (ctx: { clients: InvoiceMcpClients }, a: { ref: string; external_number: string }) => ({ invoice: await ctx.clients.invoice.setExternalNumber(a.ref, a.external_number) }),
+      run: async (ctx: { clients: InvoiceMcpClients }, a: { ref: string; external_number: string; from_invoice_id?: string }) => ({ invoice: await ctx.clients.invoice.setExternalNumber(a.ref, a.external_number, a.from_invoice_id ? { from_invoice_id: a.from_invoice_id } : {}) }),
     }),
 
     defineTool({
@@ -227,7 +231,7 @@ export function invoiceTools(): McpTool<InvoiceMcpClients>[] {
         'Records that money was received against a FINALIZED invoice, and returns the invoice with its new balance; when the balance reaches zero it becomes `paid`. WRITES to the books. ' +
         'The amount is integer cents and cannot exceed the balance (`overpayment`); a draft, void or already paid invoice is refused. ' +
         'Give `reference` (the bank or processor\'s own id) whenever you have one: a second call with the same reference on the same invoice changes nothing, so a retry is safe. ' +
-        '`document_date` is the day the money was received (default today, UTC); the payment that settles the invoice gives its `paid_date`. ' +
+        '`document_date` is the day the money was received: send the day the user means: omitted, it is today in UTC, which is yesterday in Türkiye between 00:00 and 03:00. It is not before the invoice\'s own `document_date` (`date_before_invoice`); the payment that settles the invoice gives its `paid_date`. ' +
         'This records a payment that happened; it does not charge anybody.',
       input: z.object({
         ref: REF,
@@ -258,10 +262,11 @@ export function invoiceTools(): McpTool<InvoiceMcpClients>[] {
         yearly: z.boolean().describe('true: the counter restarts each calendar year (of `document_date`).'),
         time_zone: z.string().optional().describe('Deprecated: accepted and ignored.'),
         next: z.number().int().min(1).optional().describe('The counter to continue from (this year\'s, when yearly). Omit to continue where the series is.'),
+        year: z.number().int().min(1).max(9999).optional().describe('Which year\'s series `next` applies to (yearly series only). Omit for the current year (UTC).'),
       }),
       access: 'write',
       permission: 'invoice.configure',
-      run: async (ctx: { clients: InvoiceMcpClients }, a: { prefix: string; digits: number; yearly: boolean; time_zone?: string; next?: number }) => ({ numbering: await ctx.clients.invoice.setNumbering(a) }),
+      run: async (ctx: { clients: InvoiceMcpClients }, a: { prefix: string; digits: number; yearly: boolean; time_zone?: string; next?: number; year?: number }) => ({ numbering: await ctx.clients.invoice.setNumbering(a) }),
     }),
 
     defineTool({
@@ -269,7 +274,7 @@ export function invoiceTools(): McpTool<InvoiceMcpClients>[] {
       title: 'Void an invoice',
       description:
         'Cancels a FINALIZED invoice that has no payments: its status becomes `void` and it stays on record. WRITES, and it cannot be undone. Ask the user to confirm first. ' +
-        'Drafts are not voided (edit them or leave them); an invoice with payments or already paid is refused (`has_payments`, `already_paid`). Give a `reason`; `void_date` defaults to today (UTC). The invoice keeps its numbers.',
+        'Drafts are not voided (edit them or leave them); an invoice with payments or already paid is refused (`has_payments`, `already_paid`). Give a `reason`. `void_date` is the day it is voided, not before the invoice date: send the day the user means: omitted, it is today in UTC, which is yesterday in Türkiye between 00:00 and 03:00. The invoice keeps its numbers.',
       input: z.object({ ref: REF, reason: z.string().optional().describe('Why it is being voided; kept on the record.'), void_date: documentDate(z).describe('The day it is voided, YYYY-MM-DD. Defaults to today in UTC; a future date is refused.') }),
       access: 'write',
       permission: 'invoice.void',

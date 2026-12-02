@@ -337,6 +337,8 @@ export interface NumberingInput {
   time_zone?: string
   /** The counter to continue from (this year's, when yearly). Omitted: the series continues where it is. It can only go forward. */
   next?: number
+  /** Which year's series `next` applies to, for a yearly series. Default: the current year (UTC). */
+  year?: number
 }
 
 export interface FiscalInput {

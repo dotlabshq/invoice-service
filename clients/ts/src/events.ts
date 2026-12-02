@@ -55,6 +55,7 @@ export const InvoiceEvents = defineAggregate('invoice', {
     total_cents: z.number().int(),
     metadata: z.string().optional(), // 1.1.0
     external_number: z.string().optional(), // 1.2.0
+    previous_external_number: z.string().optional(), // 2.0: present when this update changed it ('' = none before)
     at: z.number().int(),
   }),
   // Finalize: assign the per-org number, freeze lines + totals, set issue/due.
@@ -99,11 +100,13 @@ export const InvoiceEvents = defineAggregate('invoice', {
   InvoiceExternalNumberSet: z.object({
     external_number: z.string().min(1),
     previous: z.string().optional(), // 2.0: what it was ('' = none)
+    moved_from: z.string().optional(), // 2.0: the void invoice it was taken from, in the same operation
     at: z.number().int(),
   }),
   // 2.0. The external number taken off an issued invoice (a number is moved by clearing it first).
   InvoiceExternalNumberCleared: z.object({
     previous: z.string().min(1),
+    moved_to: z.string().optional(), // 2.0: the invoice it was moved to, in the same operation
     at: z.number().int(),
   }),
   // 1.1.0. The provider's document, whole (absolute values like every event here), by (system, external id): the
@@ -161,11 +164,19 @@ export const NumberingEvents = defineAggregate('numbering', {
     at: z.number().int(),
   }),
   NumberingCleared: z.object({ at: z.number().int() }),
-  NumberClaimed: z.object({ invoice_id: z.string().min(1), series_key: z.string(), number: z.number().int(), at: z.number().int() }),
+  NumberClaimed: z.object({ invoice_id: z.string().min(1), series_key: z.string(), number: z.number().int(), claim_id: z.string().optional(), at: z.number().int() }),
   NumberReleased: z.object({ invoice_id: z.string().min(1), at: z.number().int() }),
   // `invoice_version` (1.2.1): the version of the invoice's stream the claiming write emits at. While the stream is still
   // there, that write is in flight. Absent from claims written before.
-  ExternalNumberClaimed: z.object({ external_number: z.string().min(1), invoice_id: z.string().min(1), invoice_version: z.number().int().optional(), at: z.number().int() }),
+  ExternalNumberClaimed: z.object({ external_number: z.string().min(1), invoice_id: z.string().min(1), invoice_version: z.number().int().optional(), claim_id: z.string().optional(), at: z.number().int() }),
+  // 2.0, fencing. Written at the version a claim was made at, right before the write the claim is for: if the lease ran out
+  // and another writer took the claim over, the stream has moved and this append is refused, so the write does not happen.
+  // It also starts the lease again. Read like the claim it confirms.
+  NumberConfirmed: z.object({ invoice_id: z.string().min(1), series_key: z.string(), number: z.number().int(), claim_id: z.string().optional(), at: z.number().int() }),
+  ExternalNumberConfirmed: z.object({ external_number: z.string().min(1), invoice_id: z.string().min(1), invoice_version: z.number().int().optional(), claim_id: z.string().optional(), at: z.number().int() }),
+  // 2.0. `claim_id` tells two writers of one invoice apart: a claim is given back, or confirmed, only by the writer that made it.
+  // A finalize or a set that failed gives its external number back at once.
+  ExternalNumberReleased: z.object({ external_number: z.string().min(1), invoice_id: z.string().min(1), at: z.number().int() }),
 })
 
 export const FISCAL_STATUSES = ['not_submitted', 'queued', 'submitted', 'accepted', 'rejected', 'cancelled'] as const
