@@ -87,10 +87,12 @@ describe('through a real MCP client', () => {
   it('2.1: list takes the refund states; get and list tell of refunds; no tool records one', async () => {
     const c = await session()
     calls.length = 0
-    await c.callTool({ name: 'invoice_list', arguments: { payment_status: ['refunded', 'partially_refunded'] } })
-    expect(calls).toEqual([['listPage', { limit: 100, payment_status: ['refunded', 'partially_refunded'] }]])
+    await c.callTool({ name: 'invoice_list', arguments: { refund_status: ['refunded', 'partially_refunded'] } })
+    expect(calls).toEqual([['listPage', { limit: 100, refund_status: ['refunded', 'partially_refunded'] }]])
+    expect(await refused(c, 'invoice_list', { payment_status: ['refunded'] })).toBeTruthy()
+    expect(await refused(c, 'invoice_list', { refund_status: ['late'] })).toBeTruthy()
     const tools = invoiceTools()
-    for (const name of ['invoice_list', 'invoice_get']) expect(tools.find((t) => t.name === name)!.description).toMatch(/refunded_cents/)
+    for (const name of ['invoice_list', 'invoice_get']) expect(tools.find((t) => t.name === name)!.description).toMatch(/refund_status/)
     expect(tools.map((t) => t.name).filter((n) => /refund/.test(n))).toEqual([])
   })
 

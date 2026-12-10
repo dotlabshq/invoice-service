@@ -36,9 +36,9 @@ export const INVOICE_ACTIONS = {
   'invoice.finalize': { min_role: 'member', access: 'write' },
   // Recording that money came in.
   'invoice.record_payment': { min_role: 'member', access: 'write' },
-  // Recording that a payment was given back, in part or in full, or that such a refund moved (2.1). A payment fact, like
-  // recording a payment; stripe-service records it as a service.
-  'invoice.refund_record': { min_role: 'member', access: 'write' },
+  // Recording that a payment was given back, in part or in full, or that such a refund moved (2.1). stripe-service records
+  // a provider's refunds as a service; a person (an admin) records only `manual:` refunds, on payments entered by hand.
+  'invoice.refund_record': { min_role: 'admin', access: 'write' },
   // Cancelling an issued invoice.
   'invoice.void': { min_role: 'member', access: 'write' },
   // Keeping a copy of a document issued elsewhere (Stripe's invoice, a paper one): the mirror upsert.

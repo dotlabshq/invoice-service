@@ -34,6 +34,7 @@ type InvoiceRow = {
   amount_paid_cents: number
   balance_cents: number
   refunded_cents?: number
+  refund_status?: string
   created_at?: number
   document_date?: string | null
   due_date?: string | null
@@ -80,7 +81,8 @@ const filterOptions = (c: Command): Command =>
   c.option('--status <status>', 'Filter: draft | finalized | paid | void')
     .option('--from <date>', 'Invoice date on or after, YYYY-MM-DD')
     .option('--to <date>', 'Invoice date on or before, YYYY-MM-DD')
-    .option('--payment-status <list>', 'unpaid | partially_paid | paid | partially_refunded | refunded | not_due (comma-separated)')
+    .option('--payment-status <list>', 'unpaid | partially_paid | paid | not_due (comma-separated)')
+    .option('--refund-status <list>', 'none | partially_refunded | refunded (comma-separated)')
     .option('--overdue', 'Owed, with a due date in the past')
     .option('--source <source>', 'local | stripe | manual')
     .option('--fiscal-status <status>', 'not_submitted | queued | submitted | accepted | rejected | cancelled')
@@ -91,13 +93,14 @@ export function buildInvoiceCommand(deps: InvoiceCliDeps): Command {
   const { http } = deps
   const cli = deps.cliName ?? 'cli'
 
-  type ListOpts = { output: string; from?: string; to?: string; status?: string; paymentStatus?: string; overdue?: boolean; source?: string; fiscalStatus?: string; customerId?: string; externalNumber?: string }
+  type ListOpts = { output: string; from?: string; to?: string; status?: string; paymentStatus?: string; refundStatus?: string; overdue?: boolean; source?: string; fiscalStatus?: string; customerId?: string; externalNumber?: string }
   const listInvoices = async (opts: ListOpts) => {
     const params = new URLSearchParams()
     if (opts.from) params.set('from', opts.from)
     if (opts.to) params.set('to', opts.to)
     if (opts.status) params.set('status', opts.status)
     if (opts.paymentStatus) params.set('payment_status', opts.paymentStatus)
+    if (opts.refundStatus) params.set('refund_status', opts.refundStatus)
     if (opts.overdue) params.set('overdue', 'true')
     if (opts.source) params.set('source', opts.source)
     if (opts.fiscalStatus) params.set('fiscal_status', opts.fiscalStatus)
@@ -115,6 +118,7 @@ export function buildInvoiceCommand(deps: InvoiceCliDeps): Command {
         { key: 'customer_name', label: 'CUSTOMER', fmt: (v, r) => (v as string) ?? (r as InvoiceRow).customer_id },
         { key: 'total_cents', label: 'TOTAL', fmt: (v, r) => fmtMoney(v as number, (r as InvoiceRow).currency) },
         { key: 'balance_cents', label: 'BALANCE', fmt: (v, r) => fmtMoney(v as number, (r as InvoiceRow).currency) },
+        { key: 'refund_status', label: 'REFUND', wide: true, fmt: (v) => (v as string) ?? 'none' },
         { key: 'refunded_cents', label: 'REFUNDED', wide: true, fmt: (v, r) => fmtMoney((v as number | undefined) ?? 0, (r as InvoiceRow).currency) },
         { key: 'source', label: 'SOURCE', wide: true, fmt: (v) => (v as string) ?? 'local' },
         { key: 'created_at', label: 'CREATED', wide: true, fmt: (v) => fmtDate(v as number) },
@@ -143,6 +147,7 @@ export function buildInvoiceCommand(deps: InvoiceCliDeps): Command {
           ...(self.to ?? parent.to ? { to: (self.to ?? parent.to) as string } : {}),
           ...(self.status ?? parent.status ? { status: (self.status ?? parent.status) as string } : {}),
           ...(self.paymentStatus ?? parent.paymentStatus ? { paymentStatus: (self.paymentStatus ?? parent.paymentStatus) as string } : {}),
+          ...(self.refundStatus ?? parent.refundStatus ? { refundStatus: (self.refundStatus ?? parent.refundStatus) as string } : {}),
           ...(self.overdue ?? parent.overdue ? { overdue: true } : {}),
           ...(self.source ?? parent.source ? { source: (self.source ?? parent.source) as string } : {}),
           ...(self.fiscalStatus ?? parent.fiscalStatus ? { fiscalStatus: (self.fiscalStatus ?? parent.fiscalStatus) as string } : {}),
@@ -208,7 +213,7 @@ export function buildInvoiceCommand(deps: InvoiceCliDeps): Command {
             ['total', fmtMoney(inv['total_cents'] as number, cur)],
             ['paid', fmtMoney(inv['amount_paid_cents'] as number, cur)],
             ['balance', fmtMoney(inv['balance_cents'] as number, cur)],
-            ...((inv['refunded_cents'] as number | undefined) ? [['refunded', fmtMoney(inv['refunded_cents'] as number, cur)] as [string, string]] : []),
+            ...((inv['refunded_cents'] as number | undefined) ? [['refunded', `${fmtMoney(inv['refunded_cents'] as number, cur)} (${String(inv['refund_status'] ?? '')})`] as [string, string]] : []),
             ['payment', String(inv['payment_status'] ?? '')],
             ['full_id', String(inv['id'])],
           ])

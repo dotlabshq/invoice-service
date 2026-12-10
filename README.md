@@ -139,7 +139,7 @@ the same person's session, read-only token and agent get different answers.
 | `invoice.write` | member | write | drafting, editing a draft |
 | `invoice.finalize` | member | write | issuing a draft (number, frozen) |
 | `invoice.record_payment` | member | write | recording money received |
-| `invoice.refund_record` | member | write | recording that a payment was given back, or that such a refund moved (2.1) |
+| `invoice.refund_record` | admin | write | recording that a payment was given back, or that such a refund moved (2.1) |
 | `invoice.void` | member | write | cancelling an issued invoice |
 | `invoice.mirror` | member | write | the mirror upsert (stripe-service, a person's hand-entered documents) |
 | `invoice.fiscal_update` | admin | write | the fiscal state, and the external number of an issued invoice; nobody gets it by being able to write |
@@ -155,43 +155,52 @@ event's `actor` is `user:<id>`, `agent:<name>@<handle>`, `machine:<key>@<org>` o
 ## Refunds (2.1)
 
 A refund made in the provider (Stripe's `charge.refunded`, which stripe-service 1.6.0 forwards) or by hand reaches the
-invoice it paid. The shape is the smallest useful one:
+invoice it paid. The shape is the smallest useful one, and its upsert rule is pay-service 1.3.0's:
 
 - **Recorded on the payment.** `PUT /invoices/:ref/payments/:payment_id/refunds/:refund_id { amount_cents, status, document_date? }`,
-  where `payment_id` is the one the payment was recorded with (`POST /invoices/:ref/payments`). `status` is `pending`,
-  `succeeded`, `failed` or `canceled`; only `succeeded` refunds count. Unknown payment: `404 payment_not_found`. Local, manual
-  **and mirrored** invoices take it: a mirror's document is the provider's, but a refund, like the payment entry before it, is
-  a payment fact.
-- **Idempotent and order-proof.** An upsert keyed by `refund_id`: the same body again writes nothing (an omitted
-  `document_date` keeps the stored day), a status change writes one event. Statuses are ordered `pending` < `succeeded` <
-  `failed` / `canceled` (final), and one behind the stored status is a late delivery that changes nothing, so the end state
-  does not depend on the order the webhooks came in. A succeeded refund can still fail (the bank returns it) and is then no
-  longer counted. A refund's amount does not change (`409 refund_mismatch`); a `refund_id` is one refund in the organization
-  (`409 refund_id_taken`).
-- **Never more than the payment.** The succeeded refunds of one payment add up to at most its amount
-  (`409 refund_exceeds_payment`, with `payment_amount_cents` and `refunded_cents`). The invoice's row holds its refunds and the
-  event is written at the version the decision read, so two refunds racing cannot both pass.
-- **Nothing is reversed.** `amount_paid_cents`, `balance_cents` and `status` stay: a refunded invoice is still `paid`, so it is
-  never listed as unpaid or overdue. The invoice answers `refunded_cents` (the succeeded refunds), and a paid invoice's
-  `payment_status` is `partially_refunded`, or `refunded` once they reach the amount paid. **A partially paid invoice with a
-  refund keeps `partially_paid`** (it is still owed; `refunded_cents` shows the refund). `GET /invoices/:ref` lists each
-  payment's `refunded_cents` and `refunds[]`. `?payment_status=refunded,partially_refunded` filters by them, and `paid` no
-  longer returns paid invoices that were refunded.
-- **Dates** (ADR 0010): `document_date` absent is today (UTC), a future one is refused, and it is not before the payment's day
-  (`400 date_before_payment`); mirrors are exempt from the order rule, as in 2.0.
-- **The ledger.** A succeeded refund is a transaction of kind `refund` with a negative amount and its `document_date` in
-  `/transactions` and `/invoices/:ref/payments` (one row per `refund_id`, following its status; pending, failed and canceled
-  refunds moved no money and are not listed there). The invoice is written first; a ledger write a crash left behind is
-  written by the next delivery of that refund.
+  where `payment_id` is the payment's id as `GET /invoices/:ref` lists it: the `payment_id` it was recorded with, or its
+  ledger id when it was recorded without one. `status` is `pending`, `succeeded`, `failed` or `canceled`. Unknown payment:
+  `404 payment_not_found`.
+- **Who may record what.** A refund id carries its provider's prefix (`stripe:re_…`) or `manual:` for one a person records.
+  A service caller (stripe-service) records any refund, on local and mirrored invoices alike. A person needs
+  `invoice.refund_record` (**admin**) and records only `manual:` refunds: a provider's id is `403 provider_refund`; never
+  on a mirror (`409 mirrored`), and never on a payment a service recorded (`409 provider_managed`), whose refunds come
+  from the provider.
+- **The upsert rule** (identical in pay-service), keyed by `refund_id`:
+  - the amount never changes after the first write (`409 refund_mismatch`);
+  - `pending` never overwrites a final status (`succeeded`, `failed`, `canceled`); between final statuses the last write
+    wins (a succeeded refund can still fail, and a failed one can still succeed);
+  - the same body again writes nothing (an omitted `document_date` keeps the stored day).
+- **One invoice per refund id.** A refund id is claimed for the organization on its first write and held by that invoice for
+  good; two invoices recording it at once cannot both hold it (`409 refund_id_taken`).
+- **Never more than the payment.** Pending and succeeded refunds of one payment together never exceed its amount
+  (`409 refund_exceeds_payment`, with `payment_amount_cents` and `held_cents`), so an accepted pending refund can always
+  succeed. Only `succeeded` refunds count in `refunded_cents`.
+- **Nothing is reversed.** `amount_paid_cents`, `balance_cents`, `status` and `payment_status` stay as they are. The invoice
+  answers `refunded_cents` and `refund_status`: `none`, `partially_refunded`, or `refunded` once the succeeded refunds reach
+  what was paid on the invoice (`amount_paid_cents`; the total for a paid mirror, so a paid mirror of 990 with a payment
+  entry of 500 refunded in full is `partially_refunded`). **For a partially paid invoice with a refund nothing is reversed
+  either: the balance stays as it is (still owed, still overdue when due) and `refund_status` shows the refund.**
+  `GET /invoices/:ref` lists each payment's `refunded_cents` and `refunds[]`, ordered by (`document_date`, `created_at`,
+  `refund_id`). `?refund_status=partially_refunded,refunded` filters by it; `payment_status` filters as in 2.0.
+- **Dates** (ADR 0010): `document_date` absent is today (UTC) and a future one is refused. On a local invoice it is not
+  before the payment's day (`400 date_before_payment`); manual invoices and mirrors are exempt.
+- **The ledger is append-only.** A refund that succeeds is a transaction of kind `refund`, amount negative, with its
+  `document_date`, in `/transactions` and `/invoices/:ref/payments`. A refund that goes from succeeded to failed or
+  canceled keeps that row and gets a reversing row of kind `refund_reversal` (amount positive, the day of the change); if
+  it succeeds again, another `refund` row follows. A reader never sees a row change. Pending, failed and canceled refunds
+  that never succeeded moved no money and are not listed. The invoice is written first; a ledger row a crash left out is
+  written by the next read or write of that invoice.
 - **Event** `InvoicePaymentRefundRecorded` on the invoice (`refund_id`, `payment_id`, `amount_cents`, `status`,
-  `previous_status`, `document_date`, and the invoice's absolute `refunded_cents`, `refund_state`, `refunds`);
-  `TransactionRecorded` of kind `refund` gains `refund_id`, `refund_status`; `PaymentRecorded` gains `refund_state`.
+  `previous_status`, `document_date`, and the invoice's absolute `refunded_cents` and `refunds`); `RefundIdClaimed` on the
+  refund id's claim stream; `TransactionRecorded` of kinds `refund` and `refund_reversal` carries `refund_id`.
+  `refund_status` is derived on read, never stored, so a payment recorded by an older instance cannot clear it.
 - **No credit note and no number.** Recording a refund issues no document, voids nothing and changes no number. Whether a
   refund should also produce a credit note (an e-Fatura iade faturası, say) is a separate, later decision, waiting on
   accounting; billing does nothing automatically either.
 
-Once a refund event is written there is no rollback to 2.0: a 2.0 service does not fold `InvoicePaymentRefundRecorded` and
-reads the invoice as plainly paid.
+**Deploy every instance together.** Once a refund event is written there is no rollback to 2.0: a 2.0 instance does not
+fold `InvoicePaymentRefundRecorded` and reads the invoice as plainly paid.
 
 ## One record per invoice, whatever its source (1.1.0)
 
@@ -214,8 +223,8 @@ a boolean or null each), `tax_cents`, `fiscal` and a derived `payment_status`.
   `payments`), and paid status and `amount_paid_cents` follow from them. If a call dies between its two writes the retry
   finishes it. Allowed on mirrors too: it is how a Stripe payment reaches its mirror, and a mirror takes the amount the
   provider says (it may differ from the total).
-- **`payment_status`** is `unpaid`, `partially_paid`, `paid`, or `not_due` (a draft and a void invoice); since 2.1 also
-  `partially_refunded` and `refunded` (see Refunds). The list shows it on
+- **`payment_status`** is `unpaid`, `partially_paid`, `paid`, or `not_due` (a draft and a void invoice); a refund does not
+  change it (since 2.1 `refund_status` shows refunds; see Refunds). The list shows it on
   every row and filters by it, by `overdue=true` (finalized, so owed, with a due date before today), `source`, `fiscal_status`
   and `customer_id`.
 - **Fiscal state** (`not_submitted`, `queued`, `submitted`, `accepted`, `rejected`, `cancelled`) is changed only through

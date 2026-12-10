@@ -79,24 +79,30 @@ throw `InvoiceError` `409 mirrored`.
 ### 2.1.0: refunds
 
 ```ts
-// a refund of the payment recorded with payment_id 'pay_…': an upsert keyed by refund_id; the same body again writes nothing
-await invoices.recordRefund(id, 'pay_…', 're_…', { amount_cents: 300, status: 'pending' })
-const inv = await invoices.recordRefund(id, 'pay_…', 're_…', { amount_cents: 300, status: 'succeeded', document_date: '2026-12-09' })
+// stripe-service (a service token) records a provider's refund of the payment 'pay_…': an upsert keyed by refund_id
+await invoices.recordRefund(id, 'pay_…', 'stripe:re_…', { amount_cents: 300, status: 'pending' })
+const inv = await invoices.recordRefund(id, 'pay_…', 'stripe:re_…', { amount_cents: 300, status: 'succeeded', document_date: '2026-12-09' })
 inv.refunded_cents          // 300: the succeeded refunds
-inv.payment_status          // 'partially_refunded' (or 'refunded'); a partially paid invoice stays 'partially_paid'
-inv.status, inv.amount_paid_cents, inv.balance_cents   // unchanged: nothing is reversed, the invoice stays paid
+inv.refund_status           // 'partially_refunded' (or 'refunded' once they reach what was paid; 'none')
+inv.status, inv.payment_status, inv.amount_paid_cents, inv.balance_cents   // unchanged: nothing is reversed
 inv.payments![0]!.refunds   // [{ refund_id, amount_cents, status, document_date, created_at, updated_at }]
 
-await invoices.list({ payment_status: ['refunded', 'partially_refunded'] })   // `paid` no longer returns refunded ones
+// an admin records a refund made by hand, on a payment entered by hand
+await invoices.recordRefund(id, 'pay_bank_1', 'manual:r1', { amount_cents: 300, status: 'succeeded' })
+
+await invoices.list({ refund_status: ['refunded', 'partially_refunded'] })
 ```
 
-`status` is `pending`, `succeeded`, `failed` or `canceled` (`REFUND_STATUSES`); a status behind the stored one is ignored, so
-deliveries in any order end the same. `InvoiceError` `404 payment_not_found`, `409 refund_exceeds_payment`,
-`409 refund_mismatch`, `409 refund_id_taken`. Needs `invoice.refund_record`. `PAYMENT_STATUSES` lists every payment status.
-Transactions of kind `refund` (succeeded refunds, amount negative, `refund_id`) appear in `transactions()`. No credit note is
-made and no number changes. The CLI shows `refunded` and each refund on `get` (and a REFUNDED column with `-o wide`), and
-`--payment-status` takes the new values. MCP: `invoice_get` and `invoice_list` show the fields and `invoice_list` takes the
-new filter values; there is no tool that records a refund.
+`status` is `pending`, `succeeded`, `failed` or `canceled` (`REFUND_STATUSES`). The upsert rule is pay-service's: the amount
+never changes, `pending` never overwrites a final status, between final statuses the last write wins, and the same body
+again writes nothing. Pending and succeeded refunds of a payment never exceed it. `InvoiceError` `403 provider_refund` (a
+person with a provider's refund id), `404 payment_not_found`, `409 refund_exceeds_payment`, `409 refund_mismatch`,
+`409 refund_id_taken`, `409 mirrored`, `409 provider_managed`. A person needs `invoice.refund_record` (admin).
+`INVOICE_REFUND_STATUSES` lists the invoice's refund statuses. Transactions of kind `refund` (amount negative) and
+`refund_reversal` (a succeeded refund that failed after, amount positive) appear in `transactions()`; rows never change.
+No credit note is made and no number changes. The CLI shows `refunded` with its status and each refund on `get` (and a
+REFUND column with `-o wide`) and filters with `--refund-status`. MCP: `invoice_get` and `invoice_list` show the fields and
+`invoice_list` takes `refund_status`; there is no tool that records a refund.
 
 ## Upgrading to 2.0
 

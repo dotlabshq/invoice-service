@@ -17,7 +17,7 @@ import type {
   DocumentDateRangeInput,
 } from './types.js'
 
-export { PAYMENT_STATUSES, REFUND_STATUSES } from './types.js'
+export { INVOICE_REFUND_STATUSES, PAYMENT_STATUSES, REFUND_STATUSES } from './types.js'
 export type {
   Invoice,
   InvoiceRow,
@@ -32,6 +32,8 @@ export type {
   InvoicePayment,
   InvoiceRefund,
   InvoiceRefundEntry,
+  InvoiceRefundMovement,
+  InvoiceRefundStatus,
   RecordRefundInput,
   RefundStatus,
   InvoiceSource,
@@ -171,6 +173,7 @@ export class InvoiceClient {
     if (opts.status) q.set('status', opts.status)
     if (opts.payment_status) q.set('payment_status', [opts.payment_status].flat().join(','))
     if (opts.overdue !== undefined) q.set('overdue', String(opts.overdue))
+    if (opts.refund_status) q.set('refund_status', [opts.refund_status].flat().join(','))
     if (opts.source) q.set('source', opts.source)
     if (opts.fiscal_status) q.set('fiscal_status', opts.fiscal_status)
     if (opts.customer_id) q.set('customer_id', opts.customer_id)
@@ -242,10 +245,14 @@ export class InvoiceClient {
   }
   /**
    * Record a refund of the payment `payment_id` of this invoice, or a change of its status (2.1): an upsert keyed by
-   * `refund_id`. The same body again writes nothing, and a status that is behind the stored one (a `pending` arriving
-   * after `succeeded`) is ignored. The invoice stays `paid`: `refunded_cents` and `payment_status`
-   * (`partially_refunded`, `refunded`) say it was refunded. `404 payment_not_found`, `409 refund_exceeds_payment`,
-   * `409 refund_mismatch`, `409 refund_id_taken`. Needs `invoice.refund_record`.
+   * `refund_id`. The same body again writes nothing; `pending` never overwrites `succeeded`, `failed` or `canceled`, and
+   * between those the last write wins. Nothing is reversed: `status`, `payment_status`, `amount_paid_cents` and
+   * `balance_cents` stay; `refunded_cents` and `refund_status` say it was refunded. A refund id with a provider prefix
+   * (anything but `manual:`) is a service's to record (`403 provider_refund`); a person (an admin) records `manual:`
+   * refunds, never on a mirror (`409 mirrored`) or on a payment a provider recorded (`409 provider_managed`).
+   * `404 payment_not_found`, `409 refund_exceeds_payment` (pending and succeeded refunds above the payment),
+   * `409 refund_mismatch`, `409 refund_id_taken`. Needs `invoice.refund_record`. `payment_id` is the payment's
+   * `payment_id` as `get()` lists it (its ledger id when it was recorded without one).
    */
   async recordRefund(ref: string, payment_id: string, refund_id: string, input: RecordRefundInput): Promise<Invoice> {
     const path = `/invoices/${ref}/payments/${encodeURIComponent(payment_id)}/refunds/${encodeURIComponent(refund_id)}`

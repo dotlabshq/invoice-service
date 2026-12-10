@@ -55,12 +55,12 @@ export const readInvoices = defineProjection('invoices', InvoiceEvents, (on) => 
     amount_paid_cents: e.amount_paid_cents,
     status: e.status,
     paid_date: e.paid_date ?? null,
-    refund_state: e.refund_state ?? null, // 2.1; NULL from older events, which had no refunds
   })),
-  // 2.1. Neither the amount paid nor the status moves: the invoice stays paid.
+  // 2.1. Neither the amount paid nor the status moves: the invoice stays paid. Only this event writes these two columns,
+  // so a payment recorded by an instance that knows nothing of refunds leaves them as they are. `refund_status` is
+  // derived on read, never stored.
   InvoicePaymentRefundRecorded: on.InvoicePaymentRefundRecorded.upsert((e) => ({
     refunded_cents: e.refunded_cents,
-    refund_state: e.refund_state,
     refunds: e.refunds,
   })),
   InvoiceVoided: on.InvoiceVoided.upsert((e) => ({
@@ -130,7 +130,6 @@ export const readTransactions = defineProjection('transactions', TransactionEven
     payment_id: e.payment_id ?? null,
     document_date: e.document_date ?? null,
     refund_id: e.refund_id ?? null, // 2.1
-    refund_status: e.refund_status ?? null, // 2.1
     created_at: e.at,
   })),
 }))

@@ -1,6 +1,6 @@
 import { type FoldBase, FoldBaseError } from '@baseworks/foldbase'
-import { InvoiceEvents, TransactionEvents } from '@baseworks/invoice/events'
-import type { EmitAudit } from '@baseworks/auth/principal'
+import { InvoiceEvents, RefundIdEvents, TransactionEvents } from '@baseworks/invoice/events'
+import { serviceAudit, type EmitAudit } from '@baseworks/auth/principal'
 import { createHash, randomUUID } from 'node:crypto'
 import { FISCAL_STATUSES, NumberingEvents, type FiscalStatus } from '@baseworks/invoice/events'
 import type {
@@ -14,6 +14,8 @@ import type {
   InvoicePayment,
   InvoiceRefund,
   InvoiceRefundEntry,
+  InvoiceRefundMovement,
+  InvoiceRefundStatus,
   InvoiceSource,
   Metadata,
   MirrorInvoiceInput,
@@ -45,8 +47,11 @@ export interface UpdateInvoiceInput { customer_id?: string; lines?: InvoiceLineI
 export interface FinalizeInvoiceInput { document_date?: string; due_date?: string; external_number?: string }
 export interface RecordPaymentInput { amount_cents: number; method?: string; reference?: string; payment_id?: string; document_date?: string }
 export interface VoidInvoiceInput { reason?: string; void_date?: string }
-/** 2.1. A refund of one payment entry, keyed by `refund_id`. `document_date` absent: today (UTC) when new, kept after. */
-export interface RecordRefundInput { amount_cents: number; status: RefundStatus; document_date?: string }
+/**
+ * 2.1. A refund of one payment entry, keyed by `refund_id`. `document_date` absent: today (UTC) when new, kept after.
+ * `caller`: a service (a provider's connector) or a person; the route says which, and who may record what.
+ */
+export interface RecordRefundInput { amount_cents: number; status: RefundStatus; document_date?: string; caller: 'service' | 'person' }
 /** `from` / `to`: calendar days, both included, compared with `document_date`. */
 export interface DateRange { from?: string; to?: string }
 /** The list's filters (1.1.0). All combine with AND. */
@@ -55,6 +60,8 @@ export interface ListInvoicesOptions extends DateRange {
   offset?: number
   status?: string
   payment_status?: PaymentStatus[]
+  /** 2.1 */
+  refund_status?: InvoiceRefundStatus[]
   overdue?: boolean
   source?: InvoiceSource
   fiscal_status?: FiscalStatus
@@ -159,28 +166,24 @@ function parseJson<T>(s: string | null | undefined, fallback: T): T {
   }
 }
 
-/**
- * How much of what was paid has been given back (2.1): `none`, `partial`, or `full` once the succeeded refunds reach the
- * amount paid. Stored on the row (`refund_state`) only so a list can filter by it; written with every change of either sum.
- */
-export type RefundState = 'none' | 'partial' | 'full'
-export function refundStateOf(amount_paid_cents: number, refunded_cents: number): RefundState {
-  if (refunded_cents <= 0) return 'none'
-  return refunded_cents >= amount_paid_cents ? 'full' : 'partial'
+/** Where the invoice stands with its payments. Derived from the row, never stored. A refund does not change it (2.1). */
+export function paymentStatusOf(status: string, amount_paid_cents: number): PaymentStatus {
+  if (status === 'draft' || status === 'void') return 'not_due'
+  if (status === 'paid') return 'paid'
+  return amount_paid_cents > 0 ? 'partially_paid' : 'unpaid'
 }
 
 /**
- * Where the invoice stands with its payments. Derived from the row, never stored. A refund reverses nothing: a paid
- * invoice stays `paid` in `status` and reads `partially_refunded` / `refunded` here. A partially paid invoice with a
- * refund stays `partially_paid` (it is still owed; `refunded_cents` shows the refund).
+ * What of the invoice's payments was given back (2.1), beside `payment_status`, which a refund never changes. `refunded`
+ * once the succeeded refunds reach the amount paid on the invoice. A paid invoice was paid in full, so for it that is the
+ * larger of the linked payments and the total: a paid mirror of 990 with 500 linked and 500 refunded is
+ * `partially_refunded`. Derived on every read, so a later payment or a mirror's new total moves it with nothing written.
  */
-export function paymentStatusOf(status: string, amount_paid_cents: number, refunded_cents = 0): PaymentStatus {
-  if (status === 'draft' || status === 'void') return 'not_due'
-  if (status === 'paid') {
-    const refunded = refundStateOf(amount_paid_cents, refunded_cents)
-    return refunded === 'full' ? 'refunded' : refunded === 'partial' ? 'partially_refunded' : 'paid'
-  }
-  return amount_paid_cents > 0 ? 'partially_paid' : 'unpaid'
+export function refundStatusOf(r: Pick<InvoiceRow, 'status' | 'amount_paid_cents' | 'total_cents' | 'refunded_cents'>): InvoiceRefundStatus {
+  const refunded = r.refunded_cents ?? 0
+  if (refunded <= 0) return 'none'
+  const paid = r.status === 'paid' ? Math.max(r.amount_paid_cents, r.total_cents) : r.amount_paid_cents
+  return refunded >= paid ? 'refunded' : 'partially_refunded'
 }
 
 /** The refunds an invoice row holds (2.1), oldest first. A row from before has none. */
@@ -249,22 +252,30 @@ function toInvoice(r: InvoiceRow, derived: Derived = {}): InvoiceDto {
     external_refs: parseJson<ExternalRef[]>(r.external_refs, []),
     metadata: parseJson<Metadata>(r.metadata, {}),
     tax_cents: r.tax_cents ?? 0,
-    payment_status: paymentStatusOf(r.status, r.amount_paid_cents, r.refunded_cents ?? 0),
+    payment_status: paymentStatusOf(r.status, r.amount_paid_cents),
+    refund_status: refundStatusOf(r),
     fiscal: fiscalOf(r),
   }
 }
 
 /** The stream of the ledger entry of one payment_id: made from it, so one payment_id is one entry. */
 export const paymentTxnId = (payment_id: string) => `pay-${createHash('sha256').update(payment_id).digest('hex').slice(0, 32)}`
-/** The stream of the ledger entry of one refund_id (2.1): one refund_id is one entry, written again when its status moves. */
-export const refundTxnId = (refund_id: string) => `rfd-${createHash('sha256').update(refund_id).digest('hex').slice(0, 32)}`
+/**
+ * The ledger rows of one refund_id (2.1), one stream each, written once: its first movement is `rfd-<hash>`, the next ones
+ * `rfd-<hash>-<n>` (n = 1, 2, …).
+ */
+export const refundTxnId = (refund_id: string, n = 0) => `rfd-${createHash('sha256').update(refund_id).digest('hex').slice(0, 32)}${n ? `-${n}` : ''}`
+/** The claim stream of a refund id (2.1): whoever wrote its first event holds the id for good. */
+export const refundIdStream = (refund_id: string) => `rid-${createHash('sha256').update(`refund:${refund_id}`).digest('hex').slice(0, 40)}`
 
 /**
- * The order of a refund's statuses (2.1), so deliveries in any order end the same: a status ranked below the stored one
- * is a late delivery and changes nothing (`pending` after `succeeded`); `failed` and `canceled` are final. A succeeded
- * refund can still fail (the bank sends it back), and is then no longer counted.
+ * A refund's final statuses (2.1). `pending` never overwrites one (late news, nothing written); between them the last write
+ * wins, so a succeeded refund that the bank returns can fail, and one reported failed and then succeeded counts again.
+ * pay-service 1.3.0 applies the same rule to a payment's refunds.
  */
-const REFUND_RANK: Record<RefundStatus, number> = { pending: 0, succeeded: 1, failed: 2, canceled: 2 }
+const FINAL: ReadonlySet<RefundStatus> = new Set(['succeeded', 'failed', 'canceled'])
+/** What counts against the payment: pending and succeeded refunds, so an accepted pending refund can always succeed. */
+const HELD: ReadonlySet<RefundStatus> = new Set(['pending', 'succeeded'])
 
 const METADATA_KEY = /^[a-z][a-z0-9_]*$/
 /** At most 50 keys, snake_case, values a string (500 chars at most), a number, a boolean or null. */
@@ -295,6 +306,7 @@ export function createStore(fb: FoldBase, options: StoreOptions = {}) {
       invoices: t.catalog(InvoiceEvents),
       transactions: t.catalog(TransactionEvents),
       numbering: t.catalog(NumberingEvents),
+      refundIds: t.catalog(RefundIdEvents),
       events: (streamId: string, fromVersion: number) => t.readStream(streamId, { fromVersion, limit: 500 }),
       version: (streamId: string) => t.streamVersion(streamId).then((v) => v.version),
     }
@@ -339,23 +351,20 @@ export function createStore(fb: FoldBase, options: StoreOptions = {}) {
     const and: Array<Record<string, unknown>> = []
     if (opts.status) and.push({ status: { eq: opts.status } })
     if (opts.payment_status?.length) {
-      // `refund_state` is NULL on rows that never had a refund or a payment since 2.1: read as none
       const one = (p: PaymentStatus): Record<string, unknown> =>
-        p === 'paid' ? { and: [{ status: { eq: 'paid' } }, { or: [{ refund_state: { eq: null } }, { refund_state: { eq: 'none' } }] }] }
-        : p === 'partially_refunded' ? { and: [{ status: { eq: 'paid' } }, { refund_state: { eq: 'partial' } }] }
-        : p === 'refunded' ? { and: [{ status: { eq: 'paid' } }, { refund_state: { eq: 'full' } }] }
+        p === 'paid' ? { status: { eq: 'paid' } }
         : p === 'unpaid' ? { and: [{ status: { eq: 'finalized' } }, { amount_paid_cents: { lte: 0 } }] }
         : p === 'partially_paid' ? { and: [{ status: { eq: 'finalized' } }, { amount_paid_cents: { gt: 0 } }] }
         : { status: { in: ['draft', 'void'] } }
       and.push({ or: opts.payment_status.map(one) })
     }
-    // Owed and past due: finalized (so unpaid or partly paid) with a due date before today (UTC). A refunded invoice is
-    // paid, so it is never here.
+    // Owed and past due: finalized (so unpaid or partly paid) with a due date before today (UTC). A paid invoice, refunded
+    // or not, is never here.
     if (opts.overdue) {
-      const today = todayUtc()
+      const due_before = todayUtc()
       and.push({ status: { eq: 'finalized' } }, { or: [
-        { due_date: { lt: today } },
-        { and: [{ due_date: { eq: null } }, { due_at: { gt: 0 } }, { due_at: { lt: documentDateToMs(today) } }] },
+        { due_date: { lt: due_before } },
+        { and: [{ due_date: { eq: null } }, { due_at: { gt: 0 } }, { due_at: { lt: documentDateToMs(due_before) } }] },
       ] })
     }
     if (opts.source) {
@@ -459,8 +468,27 @@ export function createStore(fb: FoldBase, options: StoreOptions = {}) {
   }
 
   async function listInvoices(orgId: string, opts: ListInvoicesOptions = {}): Promise<InvoiceDto[]> {
-    const rows = await invoiceRows(orgId, filterOf(opts), checkRange(opts), opts.limit ?? 50, opts.offset ?? 0)
+    const where = filterOf(opts)
+    const refunds = opts.refund_status?.length ? await refundFilter(orgId, opts.refund_status) : undefined
+    const rows = await invoiceRows(orgId, refunds ? both(where, refunds) : where, checkRange(opts), opts.limit ?? 50, opts.offset ?? 0)
     return present(orgId, rows)
+  }
+
+  /**
+   * The `where` of a `refund_status` filter (2.1). `none` is a column (no succeeded refund). `refunded` and
+   * `partially_refunded` compare two sums the read model cannot compare, so the invoices with a refund are read (few: only
+   * those ever refunded), decided here as `refundStatusOf` decides, and named by id.
+   */
+  async function refundFilter(orgId: string, wanted: InvoiceRefundStatus[]): Promise<Record<string, unknown>> {
+    const or: Array<Record<string, unknown>> = []
+    if (wanted.includes('none')) or.push({ refunded_cents: { eq: null } }, { refunded_cents: { lte: 0 } })
+    const some: InvoiceRefundStatus[] = wanted.filter((w) => w !== 'none')
+    if (some.length) {
+      const refunded = await take<InvoiceRow>(orgId, 'invoices', { refunded_cents: { gt: 0 } }, ['id'], Number.MAX_SAFE_INTEGER)
+      const ids = refunded.filter((r) => some.includes(refundStatusOf(r))).map((r) => r.id)
+      or.push(ids.length ? { id: { in: ids } } : { id: { eq: '' } })
+    }
+    return { or }
   }
 
   async function paymentsOf(orgId: string, invoice: InvoiceRow): Promise<InvoicePayment[]> {
@@ -468,7 +496,8 @@ export function createStore(fb: FoldBase, options: StoreOptions = {}) {
     const refunds = refundsOf(invoice)
     return rows.reverse().map((t) => {
       const payment_id = t.payment_id || t.id
-      const own = refunds.filter((e) => e.payment_id === payment_id)
+      const key = (e: InvoiceRefundEntry) => ({ id: e.refund_id, created_at: e.created_at, document_date: e.document_date })
+      const own = refunds.filter((e) => e.payment_id === payment_id).sort((a, b) => compareDocumentOrder(key(a), key(b)))
       return {
       payment_id: t.payment_id || t.id,
       amount_cents: t.amount_cents,
@@ -478,7 +507,7 @@ export function createStore(fb: FoldBase, options: StoreOptions = {}) {
       document_date: paymentDateOf(t),
       created_at: t.created_at,
       refunded_cents: succeededOf(own),
-      refunds: own.map(({ payment_id: _p, ...r }): InvoiceRefund => ({ ...r, document_date: parseDocumentDate(r.document_date) })),
+      refunds: own.map(({ payment_id: _p, movements: _m, ...r }): InvoiceRefund => ({ ...r, document_date: parseDocumentDate(r.document_date) })),
       }
     })
   }
@@ -487,6 +516,8 @@ export function createStore(fb: FoldBase, options: StoreOptions = {}) {
   async function getInvoice(orgId: string, ref: string, o: { payments?: boolean } = {}): Promise<InvoiceDto | null> {
     const row = await rowByRef(orgId, ref)
     if (!row) return null
+    // every read of one invoice, and every write (each ends here), puts back a refund's ledger row a crash left out
+    if (refundsOf(row).length) await repairRefundLedger(orgId, row, serviceAudit('invoice-service', { org_id: orgId }))
     const [invoice] = (await present(orgId, [row])) as [InvoiceDto]
     return o.payments ? { ...invoice, payments: await paymentsOf(orgId, row) } : invoice
   }
@@ -1002,7 +1033,6 @@ export function createStore(fb: FoldBase, options: StoreOptions = {}) {
       ...(input.payment_id ? { payment_id: input.payment_id } : {}),
       document_date,
       ...(paid_date ? { paid_date } : {}),
-      refund_state: refundStateOf(amount_paid_cents, row.refunded_cents ?? 0),
       at: now,
     }
     if (input.payment_id) {
@@ -1042,7 +1072,6 @@ export function createStore(fb: FoldBase, options: StoreOptions = {}) {
         // the day the ledger entry says, not the retry's
         document_date: paymentDateOf(entry),
         ...(status === 'paid' ? { paid_date: dayOf(row.paid_date, row.paid_at) ?? paymentDateOf(entry) } : {}),
-        refund_state: refundStateOf(amount_paid_cents, row.refunded_cents ?? 0),
         at: Date.now(),
       }, audit).catch(throwIfConflict)
     }
@@ -1069,12 +1098,12 @@ export function createStore(fb: FoldBase, options: StoreOptions = {}) {
   }
 
   /**
-   * The money that moved: payments, and since 2.1 the refunds that succeeded (amount negative). A refund that is pending,
-   * failed or canceled moved nothing, so it is not here; the invoice lists it under its payment.
+   * The money that moved: payments and, since 2.1, refund movements (`refund` when a refund succeeds, amount negative;
+   * `refund_reversal` when a succeeded refund fails or is canceled, amount positive). Rows are never changed, so what a
+   * reader saw stays true and a change arrives as a new row. A pending refund moved nothing and has no row.
    */
   async function listTransactions(orgId: string, opts: DateRange & { invoice_id?: string; limit?: number; offset?: number } = {}): Promise<TransactionDto[]> {
-    const moved = { or: [{ kind: { ne: 'refund' } }, { refund_status: { eq: 'succeeded' } }] }
-    const where = opts.invoice_id ? both({ invoice_id: { eq: opts.invoice_id } }, moved) : moved
+    const where = opts.invoice_id ? { invoice_id: { eq: opts.invoice_id } } : undefined
     const limit = opts.limit ?? 100
     const offset = opts.offset ?? 0
     const rows = await transactionRows(orgId, where, checkRange(opts), offset + limit)
@@ -1083,17 +1112,55 @@ export function createStore(fb: FoldBase, options: StoreOptions = {}) {
 
   // ── refunds (2.1) ──────────────────────────────────────────────────────────
   //
-  // A refund is a fact about one payment entry, like the payment itself, so it is recorded on local, manual and mirrored
-  // invoices alike. The invoice's row holds every refund it has (`refunds`), and its event is written at the version the
-  // decision was read at: two refunds of one invoice, racing, cannot both pass the "not more than the payment" check, and
-  // the check never reads a ledger that is behind. The ledger entry (kind `refund`) follows the invoice, and any later
-  // call for that refund_id (a redelivery) writes it again if a crash left it behind.
+  // A refund is a fact about one payment entry, like the payment itself. The invoice's row holds every refund it has
+  // (`refunds`), and its event is written at the version the decision was read at: two refunds of one invoice, racing,
+  // cannot both pass the cap, and the cap never reads a ledger that is behind. A refund id is claimed for good by the first
+  // invoice that records it (its own stream, expected version 0), so two invoices never both hold it. The ledger rows follow
+  // the invoice, and the next read or write of the invoice puts back any a crash left out.
+
+  /** The payment entry a refund names: by its `payment_id`, or by its ledger id when it was recorded without one. */
+  async function paymentEntry(orgId: string, invoice_id: string, payment_id: string): Promise<TransactionRow | undefined> {
+    const where = both({ invoice_id: { eq: invoice_id } }, { kind: { eq: 'payment' } }, { or: [{ payment_id: { eq: payment_id } }, { id: { eq: payment_id } }] })
+    return (await scoped(orgId).q.query<TransactionRow>('transactions', { where: where as never, limit: 1 })).rows[0]
+  }
+
+  /** Whether a service wrote the payment entry (stripe-service, pay): the actor of its stream's first event. */
+  async function providerWrote(orgId: string, entry: TransactionRow): Promise<boolean> {
+    const [first] = await scoped(orgId).events(entry.id, 0)
+    return String((first as { actor?: string } | undefined)?.actor ?? '').startsWith('service:')
+  }
+
+  /** The invoice that holds a refund id, or null while none does. */
+  async function refundIdHolder(orgId: string, refund_id: string): Promise<string | null> {
+    const [first] = await scoped(orgId).events(refundIdStream(refund_id), 0)
+    return first ? String((first.payload as { invoice_id?: unknown }).invoice_id ?? '') : null
+  }
+
+  const refundIdTaken = (refund_id: string) => new StoreError(409, 'refund_id_taken', `The refund ${refund_id} is recorded on another invoice`)
+
+  /** Claim a refund id for an invoice: only one writer ever wins version 0. A loser that finds it held by this invoice carries on. */
+  async function claimRefundId(orgId: string, refund_id: string, invoice_id: string, payment_id: string, audit: Audit): Promise<void> {
+    try {
+      await scoped(orgId).refundIds.emit(refundIdStream(refund_id), 0, 'RefundIdClaimed', { refund_id, invoice_id, payment_id, at: Date.now() }, audit)
+    } catch (e) {
+      if (!(e instanceof FoldBaseError && e.status === 409)) throw e
+      if ((await refundIdHolder(orgId, refund_id)) !== invoice_id) throw refundIdTaken(refund_id)
+    }
+  }
 
   /**
-   * Record a refund of the payment `payment_id` of an invoice, or move its status: an upsert keyed by `refund_id`. The same
-   * body again writes nothing; a status ranked below the stored one (REFUND_RANK) changes nothing either. `amount_paid_cents`,
-   * `balance_cents` and `status` are not touched: the invoice says it was refunded through `refunded_cents` and
-   * `payment_status`. Succeeded refunds of one payment never add up to more than it (`409 refund_exceeds_payment`).
+   * Record a refund of the payment `payment_id` of an invoice, or a change of it: an upsert keyed by `refund_id`, the same
+   * rule as pay-service's.
+   *
+   * - the amount never changes after the first write (`409 refund_mismatch`);
+   * - `pending` never overwrites a final status (`succeeded`, `failed`, `canceled`): late news, nothing written; between
+   *   final statuses the last write wins;
+   * - the same body again writes nothing (an omitted `document_date` keeps the stored day);
+   * - pending and succeeded refunds of one payment together never exceed it (`409 refund_exceeds_payment`).
+   *
+   * Who: a person (`caller: 'person'`; the route lets one through only for `manual:` refund ids) never records on a mirror
+   * (`409 mirrored`) or on a payment entry a service wrote (`409 provider_managed`). `amount_paid_cents`, `balance_cents`,
+   * `status` and `payment_status` are not touched; `refunded_cents` and `refund_status` say it was refunded.
    */
   async function recordRefund(orgId: string, ref: string, payment_id: string, refund_id: string, input: RecordRefundInput, audit: Audit): Promise<InvoiceDto> {
     if (!refund_id || refund_id.length > 200) throw new StoreError(400, 'bad_refund_id', 'refund_id is 1 to 200 characters')
@@ -1102,103 +1169,106 @@ export function createStore(fb: FoldBase, options: StoreOptions = {}) {
     // a future day is refused whatever the stored state
     const given = input.document_date === undefined ? undefined : resolveDocumentDate(input.document_date)
     const { row, expected } = await loadForWrite(orgId, ref)
-    const { q, invoices } = scoped(orgId)
+    const { invoices } = scoped(orgId)
+    const mirrored = sourceOf(row) !== 'local'
+    if (input.caller === 'person' && mirrored) refuseMirror(row, 'recording a refund by hand')
 
-    const payment = (await q.query<TransactionRow>('transactions', { where: both({ payment_id: { eq: payment_id } }, { kind: { eq: 'payment' } }) as never, limit: 1 })).rows[0]
-    if (!payment || payment.invoice_id !== row.id) throw new StoreError(404, 'payment_not_found', `This invoice has no payment ${payment_id}`)
+    const payment = await paymentEntry(orgId, row.id, payment_id)
+    if (!payment) throw new StoreError(404, 'payment_not_found', `This invoice has no payment ${payment_id}`)
+    const key = payment.payment_id || payment.id // as GET /invoices/:ref names it
+    if (input.caller === 'person' && (await providerWrote(orgId, payment))) {
+      throw new StoreError(409, 'provider_managed', 'This payment was recorded by a provider\'s connector: its refunds are recorded by the provider\'s connector')
+    }
 
+    const holder = await refundIdHolder(orgId, refund_id)
+    if (holder !== null && holder !== row.id) throw refundIdTaken(refund_id)
     const entries = refundsOf(row)
     const current = entries.find((e) => e.refund_id === refund_id)
-    if (current && current.payment_id !== payment_id) {
+    if (current && current.payment_id !== key) {
       throw new StoreError(409, 'refund_id_taken', `The refund ${refund_id} is recorded on the payment ${current.payment_id}`)
-    }
-    if (!current) {
-      // one refund_id is one refund in the organization: its ledger entry says where it is
-      const elsewhere = (await q.query<TransactionRow>('transactions', { where: { id: { eq: refundTxnId(refund_id) } }, limit: 1 })).rows[0]
-      if (elsewhere && elsewhere.invoice_id !== row.id) throw new StoreError(409, 'refund_id_taken', `The refund ${refund_id} is recorded on another invoice`)
     }
     if (current && current.amount_cents !== input.amount_cents) {
       throw new StoreError(409, 'refund_mismatch', `The refund ${refund_id} is recorded for ${current.amount_cents} cents: a refund's amount does not change`, { amount_cents: current.amount_cents })
     }
+    const answer = async () => (await getInvoice(orgId, row.id, { payments: true }))!
+    // pending never overwrites a final status: late news, nothing written
+    if (current && FINAL.has(current.status) && input.status === 'pending') return answer()
 
-    // a late delivery (ranked below what is stored, or another final status) changes nothing, its date included
-    const behind = !!current && (REFUND_RANK[input.status] < REFUND_RANK[current.status] || (REFUND_RANK[input.status] === REFUND_RANK[current.status] && input.status !== current.status))
-    const status = behind ? current!.status : input.status
-    const document_date = (behind ? current!.document_date : given ?? current?.document_date) ?? todayUtc()
-    const changed = !current || current.status !== status || current.document_date !== document_date
+    const status = input.status
+    const document_date = given ?? current?.document_date ?? todayUtc()
+    if (current && current.status === status && current.document_date === document_date) return answer()
 
-    if (changed) {
-      // A refund is not dated before the payment it gives back. A mirror is the provider's facts, whatever order they came in.
-      const payment_date = paymentDateOf(payment)
-      if (sourceOf(row) === 'local' && compareDocumentDate(parseDocumentDate(document_date), payment_date) < 0) {
-        throw new StoreError(400, 'date_before_payment', `The refund's document_date ${document_date} is before the payment's ${payment_date}`)
-      }
-      const others = entries.filter((e) => e.refund_id !== refund_id)
-      if (status === 'succeeded') {
-        const already = succeededOf(others, payment_id)
-        if (already + input.amount_cents > payment.amount_cents) {
-          throw new StoreError(409, 'refund_exceeds_payment', `The payment ${payment_id} is ${payment.amount_cents} cents and ${already} are refunded already: ${input.amount_cents} more is too much`, { payment_amount_cents: payment.amount_cents, refunded_cents: already })
-        }
-      }
-      const now = Date.now()
-      const entry: InvoiceRefundEntry = { refund_id, payment_id, amount_cents: input.amount_cents, status, document_date, created_at: current?.created_at ?? now, updated_at: now }
-      const refunds = current ? entries.map((e) => (e.refund_id === refund_id ? entry : e)) : [...entries, entry]
-      const refunded_cents = succeededOf(refunds)
-      await invoices.emit(row.id, expected, 'InvoicePaymentRefundRecorded', {
-        refund_id,
-        payment_id,
-        amount_cents: input.amount_cents,
-        status,
-        ...(current ? { previous_status: current.status } : {}),
-        document_date,
-        refunded_cents,
-        refund_state: refundStateOf(row.amount_paid_cents, refunded_cents),
-        refunds: JSON.stringify(refunds),
-        at: now,
-      }, audit).catch(throwIfConflict)
+    // A refund is not dated before the payment it gives back. Manual documents and mirrors are the facts of elsewhere,
+    // whatever order they came in.
+    const payment_date = paymentDateOf(payment)
+    if (!mirrored && compareDocumentDate(parseDocumentDate(document_date), payment_date) < 0) {
+      throw new StoreError(400, 'date_before_payment', `The refund's document_date ${document_date} is before the payment's ${payment_date}`)
     }
-    await syncRefundLedger(orgId, row.id, refund_id, audit)
-    return (await getInvoice(orgId, row.id, { payments: true }))!
+    const others = entries.filter((e) => e.refund_id !== refund_id)
+    const held = others.filter((e) => e.payment_id === key && HELD.has(e.status)).reduce((n, e) => n + e.amount_cents, 0)
+    if (HELD.has(status) && held + input.amount_cents > payment.amount_cents) {
+      throw new StoreError(409, 'refund_exceeds_payment', `The payment ${key} is ${payment.amount_cents} cents and ${held} are refunded or pending already: ${input.amount_cents} more is too much`, { payment_amount_cents: payment.amount_cents, held_cents: held })
+    }
+
+    const now = Date.now()
+    // the money movements: a refund each time it succeeds, a reversal each time a succeeded one stops being so
+    const movements: InvoiceRefundMovement[] = [...(current?.movements ?? [])]
+    const was = current?.status === 'succeeded'
+    if (status === 'succeeded' && !was) movements.push({ kind: 'refund', document_date, recorded_at: now })
+    if (status !== 'succeeded' && was) movements.push({ kind: 'refund_reversal', document_date, recorded_at: now })
+    const entry: InvoiceRefundEntry = { refund_id, payment_id: key, amount_cents: input.amount_cents, status, document_date, created_at: current?.created_at ?? now, updated_at: now, movements }
+    const refunds = current ? entries.map((e) => (e.refund_id === refund_id ? entry : e)) : [...entries, entry]
+    const refunded_cents = refunds.filter((e) => e.status === 'succeeded').reduce((n, e) => n + e.amount_cents, 0)
+
+    if (holder === null) await claimRefundId(orgId, refund_id, row.id, key, audit)
+    await invoices.emit(row.id, expected, 'InvoicePaymentRefundRecorded', {
+      refund_id,
+      payment_id: key,
+      amount_cents: input.amount_cents,
+      status,
+      ...(current ? { previous_status: current.status } : {}),
+      document_date,
+      refunded_cents,
+      refund_status: refundStatusOf({ ...row, refunded_cents }),
+      refunds: JSON.stringify(refunds),
+      at: now,
+    }, audit).catch(throwIfConflict)
+    await repairRefundLedger(orgId, (await requireRow(orgId, row.id)), audit)
+    return answer()
   }
 
   /**
-   * The ledger entry of a refund, made to say what the invoice says: written when it is missing or behind, and nothing
-   * otherwise. The invoice is read after the entry's version, so a write that lands in between makes this emit a 409
-   * and the next attempt writes what is true then.
+   * The ledger rows of an invoice's refunds, made to say what the invoice says: each movement is one row, written once at
+   * version 0, so a row that is there is right and one that is missing (a crash between the two writes) is written. A row
+   * of that id held by another invoice is never one of these: the refund id's claim keeps one invoice per id.
    */
-  async function syncRefundLedger(orgId: string, invoice_id: string, refund_id: string, audit: Audit): Promise<void> {
-    const { transactions, q, version } = scoped(orgId)
-    const id = refundTxnId(refund_id)
-    for (let attempt = 0; attempt < 5; attempt++) {
-      const v = await version(id)
-      const row = await requireRow(orgId, invoice_id)
-      const entry = refundsOf(row).find((e) => e.refund_id === refund_id)
-      if (!entry) return
-      const ledger = (await q.query<TransactionRow>('transactions', { where: { id: { eq: id } }, limit: 1 })).rows[0]
-      if (ledger && ledger.refund_status === entry.status && ledger.document_date === entry.document_date && ledger.amount_cents === -entry.amount_cents) return
-      try {
-        await transactions.emit(id, v, 'TransactionRecorded', {
-          invoice_id,
-          invoice_number: row.number,
-          customer_id: row.customer_id,
-          customer_name: row.customer_name,
-          kind: 'refund',
-          amount_cents: -entry.amount_cents, // money going back out
-          currency: row.currency,
-          method: '',
-          reference: '',
-          payment_id: entry.payment_id,
-          refund_id,
-          refund_status: entry.status,
-          document_date: entry.document_date,
-          at: entry.created_at, // the entry keeps the instant the refund was first recorded, whatever moved since
-        }, audit)
-        return
-      } catch (e) {
-        if (!(e instanceof FoldBaseError && e.status === 409)) throw e
-      }
+  async function repairRefundLedger(orgId: string, row: InvoiceRow, audit: Audit): Promise<void> {
+    const wanted = refundsOf(row).flatMap((e) => (e.movements ?? []).map((m, n) => ({ e, m, id: refundTxnId(e.refund_id, n) })))
+    if (!wanted.length) return
+    const { transactions, q } = scoped(orgId)
+    const have = await q.query<TransactionRow>('transactions', { where: both({ invoice_id: { eq: row.id } }, { kind: { in: ['refund', 'refund_reversal'] } }) as never, limit: 10_000 })
+    const present = new Set(have.rows.filter((t) => t.invoice_id === row.id).map((t) => t.id))
+    for (const { e, m, id } of wanted) {
+      if (present.has(id)) continue
+      await transactions.emit(id, 0, 'TransactionRecorded', {
+        invoice_id: row.id,
+        invoice_number: row.number,
+        customer_id: row.customer_id,
+        customer_name: row.customer_name,
+        kind: m.kind,
+        amount_cents: m.kind === 'refund' ? -e.amount_cents : e.amount_cents, // money going back out, or coming back
+        currency: row.currency,
+        method: '',
+        reference: '',
+        payment_id: e.payment_id,
+        refund_id: e.refund_id,
+        document_date: m.document_date,
+        at: m.recorded_at, // when the movement was recorded, not when a repair wrote its row
+      }, audit).catch((err) => {
+        if (err instanceof FoldBaseError && err.status === 409) return // written meanwhile by another call
+        throw err
+      })
     }
-    // still racing after five tries: the next call for this refund writes it
   }
 
   async function voidInvoice(orgId: string, ref: string, input: VoidInvoiceInput, audit: Audit): Promise<InvoiceDto> {
@@ -1209,7 +1279,7 @@ export function createStore(fb: FoldBase, options: StoreOptions = {}) {
     if (row.status === 'void') throw new StoreError(409, 'already_void', 'Invoice is already void')
     // `paid` is terminal: voiding it would orphan the recorded payments with no reversing entry. A refund (2.1) is
     // recorded on its payment (`recordRefund`) and leaves the invoice paid, saying it was refunded (`refunded_cents`,
-    // `payment_status` `refunded`); it voids, credits and renumbers nothing. A credit note is a separate, later decision.
+    // `refund_status`); it voids, credits and renumbers nothing. A credit note is a separate, later decision.
     if (row.status === 'paid') throw new StoreError(409, 'already_paid', 'Cannot void a paid invoice')
     if (row.amount_paid_cents > 0) throw new StoreError(409, 'has_payments', 'Cannot void an invoice with recorded payments')
     const void_date = resolveDocumentDate(input.void_date)

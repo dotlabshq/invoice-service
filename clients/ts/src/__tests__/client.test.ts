@@ -190,13 +190,13 @@ describe('1.1.0: the list filters, the mirror, the fiscal state', () => {
     await c().recordPayment('i1', { amount_cents: 5, payment_id: 'pay_1' })
     expect(sent[0]!.body).toEqual({ amount_cents: 5, payment_id: 'pay_1' })
   })
-  it('2.1: recordRefund puts the refund at the payment, the ids escaped; the list takes the refund states', async () => {
+  it('2.1: recordRefund puts the refund at the payment, the ids escaped; the list filters by refund_status', async () => {
     sent.length = 0
-    await c().recordRefund('i1', 'pi_1/x', 're_1', { amount_cents: 5, status: 'succeeded', document_date: '2026-12-01' })
-    await c().list({ payment_status: ['refunded', 'partially_refunded'] })
+    await c().recordRefund('i1', 'pi_1/x', 'stripe:re_1', { amount_cents: 5, status: 'succeeded', document_date: '2026-12-01' })
+    await c().list({ refund_status: ['refunded', 'partially_refunded'] })
     expect(sent.map((s) => [s.method, s.url.replace('http://i.test/api', ''), s.body])).toEqual([
-      ['PUT', '/invoices/i1/payments/pi_1%2Fx/refunds/re_1', { amount_cents: 5, status: 'succeeded', document_date: '2026-12-01' }],
-      ['GET', '/invoices?payment_status=refunded%2Cpartially_refunded', undefined],
+      ['PUT', '/invoices/i1/payments/pi_1%2Fx/refunds/stripe%3Are_1', { amount_cents: 5, status: 'succeeded', document_date: '2026-12-01' }],
+      ['GET', '/invoices?refund_status=refunded%2Cpartially_refunded', undefined],
     ])
   })
 })

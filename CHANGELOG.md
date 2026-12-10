@@ -5,34 +5,44 @@ invoice-service and `@baseworks/invoice` are versioned together.
 ## 2.1.0
 
 An invoice shows that its payment was refunded (December release plan, wave 1; stripe-service 1.6.0 calls it from
-`charge.refunded`). Additive; see "Refunds (2.1)" in the [README](./README.md#refunds-21).
+`charge.refunded`). Additive; see "Refunds (2.1)" in the [README](./README.md#refunds-21). **Deploy every instance
+together.**
 
 - `PUT /invoices/:ref/payments/:payment_id/refunds/:refund_id { amount_cents, status, document_date? }` — an upsert keyed by
-  `refund_id` on the payment entry `payment_id`, for local, manual and mirrored invoices. Idempotent (the same body writes
-  nothing) and order-proof (`pending` < `succeeded` < `failed` / `canceled`; a status behind the stored one changes nothing).
-  `404 payment_not_found`, `409 refund_exceeds_payment` (succeeded refunds of a payment above its amount), `409 refund_mismatch`
-  (a refund's amount changed), `409 refund_id_taken`, `400 date_before_payment` (mirrors exempt), future dates refused.
-  New permission `invoice.refund_record` (member, write), registered with org-service at boot; service callers pass as on the
-  payment route.
-- The invoice answers `refunded_cents`; `payments[]` on `GET /invoices/:ref` answers `refunded_cents` and `refunds[]`.
-  `payment_status` gains `partially_refunded` and `refunded` for a paid invoice with succeeded refunds. **Nothing is reversed**:
-  `amount_paid_cents`, `balance_cents` and `status` (`paid`) stay, so a refunded invoice is never unpaid or overdue. A
-  partially paid invoice with a refund keeps `partially_paid`. Invoices without refunds (all older ones) read `refunded_cents: 0`.
-- `GET /invoices?payment_status=refunded|partially_refunded`. **Changed meaning:** `payment_status=paid` (and the derived value)
-  no longer covers a paid invoice that has succeeded refunds; ask for `paid,partially_refunded,refunded` to get them all.
-  `status=paid` is unchanged.
-- Event `InvoicePaymentRefundRecorded`; a succeeded refund is a transaction of kind `refund` (amount negative, `refund_id`,
-  `document_date`) in `/transactions` and `/invoices/:ref/payments`. `TransactionRecorded` gains `refund_id`, `refund_status`;
-  `PaymentRecorded` gains `refund_state`. New read-model columns (`refunded_cents`, `refund_state`, `refunds`; `refund_id`,
-  `refund_status`) are added at boot.
+  `refund_id` on one payment entry, found by its `payment_id` or, for a payment recorded without one, by its ledger id.
+  The upsert rule is pay-service 1.3.0's: the amount never changes (`409 refund_mismatch`); `pending` never overwrites a
+  final status (`succeeded`, `failed`, `canceled`) and between final statuses the last write wins; the same body again
+  writes nothing. `404 payment_not_found`, `409 refund_exceeds_payment` (pending and succeeded refunds of a payment above
+  its amount; `payment_amount_cents`, `held_cents`), `400 date_before_payment`, future dates refused.
+- **Who:** a refund id with a provider prefix (`stripe:re_…`; anything but `manual:`) is created or changed only by a service
+  caller (`403 provider_refund` for anyone else). A person needs the new permission `invoice.refund_record` (**admin**,
+  write; registered with org-service at boot), records only `manual:` refunds, never on a mirror (`409 mirrored`) and never
+  on a payment a service recorded (`409 provider_managed`).
+- **Refund ids are unique per organization:** the first write claims the id (event `RefundIdClaimed` on its own stream, at
+  version 0) and that invoice holds it for good; two invoices racing cannot both hold it (`409 refund_id_taken`).
+- The invoice answers `refunded_cents` and **`refund_status`** (`none`, `partially_refunded`, `refunded` = succeeded refunds
+  ≥ what was paid on the invoice), derived on read. `GET /invoices?refund_status=`. `payment_status` keeps its 2.0 values
+  and meaning. `payments[]` on `GET /invoices/:ref` answers `refunded_cents` and `refunds[]`, ordered by (`document_date`,
+  `created_at`, `refund_id`).
+- **Nothing is reversed**: `amount_paid_cents`, `balance_cents`, `status` and `payment_status` stay. For a partially paid
+  invoice with a refund the balance stays as it is (still owed) and `refund_status` shows the refund. Invoices without
+  refunds (all older ones) read `refunded_cents: 0`, `refund_status: none`.
+- **Dates:** on a local invoice a refund is not before the payment's day; manual invoices and mirrors are exempt.
+- **Ledger, append-only:** a refund that succeeds is a transaction of kind `refund` (amount negative, `refund_id`,
+  `document_date`) in `/transactions` and `/invoices/:ref/payments`; one that then fails or is canceled keeps that row and
+  gets a `refund_reversal` row (amount positive). A ledger row a crash left out is written on the next read or write of the
+  invoice. Events: `InvoicePaymentRefundRecorded`, `RefundIdClaimed`; `TransactionRecorded` gains `refund_id`. New
+  read-model columns (`refunded_cents`, `refunds`; `refund_id`) are added at boot; `PaymentRecorded` is unchanged.
 - **No credit note and no change to numbers**: a credit note is a separate, later decision (accounting's).
 - Client `recordRefund(ref, payment_id, refund_id, input)`, types `RecordRefundInput`, `InvoiceRefund`, `RefundStatus`,
-  `PAYMENT_STATUSES`, `REFUND_STATUSES`; the list filter takes the new values; GraphQL `refundedCents`. MCP: `invoice_get` and
-  `invoice_list` describe the fields and `invoice_list` takes the new filter values; **no MCP tool records a refund** (still 12
-  tools). CLI: `get` shows the refunded amount, the payment status and each refund; `--payment-status` takes the new values.
+  `InvoiceRefundStatus`, `REFUND_STATUSES`, `INVOICE_REFUND_STATUSES`; `list({ refund_status })`; GraphQL `refundedCents`,
+  `refundStatus`. MCP: `invoice_get` and `invoice_list` describe the fields and `invoice_list` takes `refund_status`; **no
+  MCP tool records a refund** (still 12 tools). CLI: `get` shows the refunded amount with its status and each refund;
+  `--refund-status`; a REFUND column with `-o wide`.
+- D6 source scan watches `todayUtc(` too; each use (refund default day, overdue, period, numbering year) is allow-listed.
 - Manifest capability `refunds`; `api_version` stays 2.0 (additive).
-- **No rollback once a refund event is written:** a 2.0 service does not fold `InvoicePaymentRefundRecorded` and would show
-  the invoice as plainly paid. Deploy the service before stripe-service 1.6.0.
+- **Deploy every instance together, and no rollback once a refund event is written:** a 2.0 instance does not fold
+  `InvoicePaymentRefundRecorded` and reads the invoice as plainly paid. Deploy the service before stripe-service 1.6.0.
 
 ## 2.0.0
 

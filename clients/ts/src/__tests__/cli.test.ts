@@ -113,7 +113,7 @@ describe('dtab invoices get / finalize / pay / void', () => {
   })
 
   it('2.1: get shows what was refunded, and each refund; the list filter takes the refund states', async () => {
-    mocks.mockGet('/invoices/inv9x2', { invoice: { ...PAID, refunded_cents: 50000, payment_status: 'partially_refunded', payments: [
+    mocks.mockGet('/invoices/inv9x2', { invoice: { ...PAID, refunded_cents: 50000, refund_status: 'partially_refunded', payments: [
       { payment_id: 'pay_1', amount_cents: 150000, currency: 'USD', method: null, reference: null, document_date: '2026-07-17', created_at: 1, refunded_cents: 50000,
         refunds: [{ refund_id: 're_1', amount_cents: 50000, status: 'succeeded', document_date: '2026-07-20', created_at: 2, updated_at: 2 }, { refund_id: 're_2', amount_cents: 100, status: 'failed', document_date: '2026-07-21', created_at: 3, updated_at: 3 }] },
     ] } })
@@ -124,8 +124,8 @@ describe('dtab invoices get / finalize / pay / void', () => {
     expect(r.stdout).toContain('failed')
     let seen = ''
     server.use(http.get(`${TEST_BASE}/invoices`, ({ request }) => { seen = new URL(request.url).search; return HttpResponse.json({ invoices: [] }) }))
-    await run(['invoices', '--payment-status', 'refunded,partially_refunded'])
-    expect(seen).toBe('?payment_status=refunded%2Cpartially_refunded')
+    await run(['invoices', '--refund-status', 'refunded,partially_refunded'])
+    expect(seen).toBe('?refund_status=refunded%2Cpartially_refunded')
   })
 
   it('finalize posts to /finalize, shows number', async () => {

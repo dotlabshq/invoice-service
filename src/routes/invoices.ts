@@ -4,7 +4,7 @@ import { zValidator } from '@hono/zod-validator'
 import { z } from 'zod'
 import { createCustomersClient, CustomersError } from '@baseworks/customers'
 import { FISCAL_STATUSES, INVOICE_SOURCES } from '@baseworks/invoice/events'
-import { PAYMENT_STATUSES, REFUND_STATUSES } from '@baseworks/invoice'
+import { INVOICE_REFUND_STATUSES, PAYMENT_STATUSES, REFUND_STATUSES } from '@baseworks/invoice'
 import { documentDate } from '@baseworks/core'
 import { documentDateFromMs, parseDocumentDate } from '@baseworks/core/document-date'
 import { requireOrg } from '@baseworks/org/hono'
@@ -193,6 +193,9 @@ export function invoicesRouter(store: Store, orgBaseUrl: string, org: OrgAccess,
     const ps = c.req.query('payment_status')
     const payment_status = ps ? ps.split(',').map((x) => x.trim()).filter(Boolean) : []
     if (payment_status.some((p) => !(PAYMENT_STATUSES as readonly string[]).includes(p))) return bad('payment_status', PAYMENT_STATUSES)
+    const rs = c.req.query('refund_status')
+    const refund_status = rs ? rs.split(',').map((x) => x.trim()).filter(Boolean) : []
+    if (refund_status.some((p) => !(INVOICE_REFUND_STATUSES as readonly string[]).includes(p))) return bad('refund_status', INVOICE_REFUND_STATUSES)
     const overdue = c.req.query('overdue')
     if (overdue !== undefined && overdue !== 'true' && overdue !== 'false') return c.json({ error: 'invalid_overdue', message: 'overdue is true or false' }, 400)
     const source = c.req.query('source')
@@ -207,6 +210,7 @@ export function invoicesRouter(store: Store, orgBaseUrl: string, org: OrgAccess,
         ...rangeOf((n) => c.req.query(n)),
         ...(status ? { status } : {}),
         ...(payment_status.length ? { payment_status: payment_status as never } : {}),
+        ...(refund_status.length ? { refund_status: refund_status as never } : {}),
         ...(overdue === 'true' ? { overdue: true } : {}),
         ...(source ? { source: source as never } : {}),
         ...(fiscal ? { fiscal_status: fiscal as never } : {}),
@@ -295,11 +299,19 @@ export function invoicesRouter(store: Store, orgBaseUrl: string, org: OrgAccess,
     return c.json({ invoice })
   })
 
-  // 2.1. A refund of one payment of the invoice (the `payment_id` the payment was recorded with), or a change of its
-  // status: an upsert keyed by `refund_id`. Mirrors take it too: a refund is a payment fact, not the document's. Service
-  // callers (stripe-service, from `charge.refunded`) pass as on the payment route.
+  // 2.1. A refund of one payment of the invoice (its `payment_id` as GET lists it), or a change of it: an upsert keyed by
+  // `refund_id`, the same rule as pay-service's. A refund id with a provider prefix (`stripe:re_…`, anything that is not
+  // `manual:`) is a provider's refund: only a service may create or change it (403 `provider_refund`), as only a service
+  // may say what a provider did. A person (an admin: `invoice.refund_record`) records `manual:` refunds, never on a mirror
+  // and never on a payment a provider recorded (both the store's to refuse). Service callers pass the permission as on
+  // the payment route.
   app.put('/invoices/:ref/payments/:payment_id/refunds/:refund_id', permit(org, 'invoice.refund_record'), zValidator('json', RefundSchema), async (c) => {
-    const invoice = await store.recordRefund(orgOf(c), c.req.param('ref'), c.req.param('payment_id'), c.req.param('refund_id'), c.req.valid('json'), auditOf(c, { org_id: orgOf(c) })).catch(fail)
+    const refund_id = c.req.param('refund_id')
+    const isService = (c.get('principal') as { kind?: string } | undefined)?.kind === 'service'
+    if (!isService && !refund_id.startsWith('manual:')) {
+      return c.json({ error: 'provider_refund', message: 'Only a service may record a provider\'s refund; a person records `manual:` refunds' }, 403)
+    }
+    const invoice = await store.recordRefund(orgOf(c), c.req.param('ref'), c.req.param('payment_id'), refund_id, { ...c.req.valid('json'), caller: isService ? 'service' : 'person' }, auditOf(c, { org_id: orgOf(c) })).catch(fail)
     return c.json({ invoice })
   })
 
