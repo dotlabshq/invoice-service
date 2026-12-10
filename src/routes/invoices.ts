@@ -4,6 +4,7 @@ import { zValidator } from '@hono/zod-validator'
 import { z } from 'zod'
 import { createCustomersClient, CustomersError } from '@baseworks/customers'
 import { FISCAL_STATUSES, INVOICE_SOURCES } from '@baseworks/invoice/events'
+import { PAYMENT_STATUSES, REFUND_STATUSES } from '@baseworks/invoice'
 import { documentDate } from '@baseworks/core'
 import { documentDateFromMs, parseDocumentDate } from '@baseworks/core/document-date'
 import { requireOrg } from '@baseworks/org/hono'
@@ -50,6 +51,7 @@ const FinalizeSchema = z.object({
 const ExternalNumberSchema = z.object({ external_number: z.string().min(1).max(64), from_invoice_id: z.string().min(1).optional() })
 const NumberingSchema = z.object({ prefix: z.string(), digits: z.number().int(), yearly: z.boolean(), next: z.number().int().optional(), year: z.number().int().optional(), time_zone: z.unknown().optional() /* before 2.0: accepted, ignored */ })
 const PaymentSchema = z.object({ amount_cents: z.number().int().positive(), method: z.string().optional(), reference: z.string().optional(), payment_id: z.string().min(1).max(200).optional(), document_date: documentDate(z) })
+const RefundSchema = z.object({ amount_cents: z.number().int().positive(), status: z.enum(REFUND_STATUSES), document_date: documentDate(z) })
 const VoidSchema = z.object({ reason: z.string().optional(), void_date: documentDate(z) })
 
 const ExternalRefSchema = z.object({
@@ -92,8 +94,6 @@ const FiscalSchema = z.object({
   external_id: z.string().max(200).optional(),
   message: z.string().max(1000).optional(),
 })
-
-const PAYMENT_STATUSES = ['unpaid', 'partially_paid', 'paid', 'not_due'] as const
 
 /**
  * The wire is snake_case (ADR-0003). Until 0.3.0 this service spoke camelCase, and callers that still do
@@ -292,6 +292,14 @@ export function invoicesRouter(store: Store, orgBaseUrl: string, org: OrgAccess,
 
   app.post('/invoices/:ref/payments', permit(org, 'invoice.record_payment'), body(PaymentSchema), async (c) => {
     const invoice = await store.recordPayment(orgOf(c), c.req.param('ref'), c.req.valid('json'), auditOf(c, { org_id: orgOf(c) })).catch(fail)
+    return c.json({ invoice })
+  })
+
+  // 2.1. A refund of one payment of the invoice (the `payment_id` the payment was recorded with), or a change of its
+  // status: an upsert keyed by `refund_id`. Mirrors take it too: a refund is a payment fact, not the document's. Service
+  // callers (stripe-service, from `charge.refunded`) pass as on the payment route.
+  app.put('/invoices/:ref/payments/:payment_id/refunds/:refund_id', permit(org, 'invoice.refund_record'), zValidator('json', RefundSchema), async (c) => {
+    const invoice = await store.recordRefund(orgOf(c), c.req.param('ref'), c.req.param('payment_id'), c.req.param('refund_id'), c.req.valid('json'), auditOf(c, { org_id: orgOf(c) })).catch(fail)
     return c.json({ invoice })
   })
 

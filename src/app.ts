@@ -71,7 +71,7 @@ export function createApp(fb: FoldBase, orgBaseUrl: string, customersBaseUrl: st
         // Moves only when the HTTP surface breaks callers, not every release. 2.0: answers renamed their date fields.
         api_version: '2.0',
         openapi_url: '/openapi.yaml',
-        capabilities: ['invoices', 'numbering', 'payments', 'transactions', 'org-scoped', 'permissions', 'mirror', 'external-refs', 'payment-status', 'fiscal-state', 'set-external-number', 'clear-external-number', 'document-dates'],
+        capabilities: ['invoices', 'numbering', 'payments', 'transactions', 'org-scoped', 'permissions', 'mirror', 'external-refs', 'payment-status', 'fiscal-state', 'set-external-number', 'clear-external-number', 'document-dates', 'refunds'],
       }),
     )
 

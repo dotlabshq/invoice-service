@@ -84,6 +84,16 @@ describe('through a real MCP client', () => {
     for (const bad of [{ payment_status: [] }, { payment_status: ['late'] }, { source: 'paypal' }]) expect(await refused(c, 'invoice_list', bad), JSON.stringify(bad)).toBeTruthy()
   })
 
+  it('2.1: list takes the refund states; get and list tell of refunds; no tool records one', async () => {
+    const c = await session()
+    calls.length = 0
+    await c.callTool({ name: 'invoice_list', arguments: { payment_status: ['refunded', 'partially_refunded'] } })
+    expect(calls).toEqual([['listPage', { limit: 100, payment_status: ['refunded', 'partially_refunded'] }]])
+    const tools = invoiceTools()
+    for (const name of ['invoice_list', 'invoice_get']) expect(tools.find((t) => t.name === name)!.description).toMatch(/refunded_cents/)
+    expect(tools.map((t) => t.name).filter((n) => /refund/.test(n))).toEqual([])
+  })
+
   it('numbering: read with invoice.read, set only with invoice.configure; the shape is checked before the call', async () => {
     const c = await session()
     expect(out(await c.callTool({ name: 'invoice_numbering', arguments: {} }))).toEqual({ numbering: { prefix: 'BSF', digits: 9, yearly: true, next: 149, next_text: 'BSF2026000000149', updated_at: 1 } })

@@ -15,7 +15,7 @@
 import { z } from 'zod'
 import { defineTool, encodeCursor, pageArgs, withPaging, type McpTool } from '@baseworks/mcp'
 import { documentDate, documentDateRange, parseDocumentDate } from '@baseworks/core'
-import type { FiscalStatus, InvoiceClient, InvoiceSource, PaymentStatus } from './client.js'
+import { PAYMENT_STATUSES, type FiscalStatus, type InvoiceClient, type InvoiceSource, type PaymentStatus } from './client.js'
 
 /** What `ctx.clients` must hold for these tools. */
 export interface InvoiceMcpClients { invoice: InvoiceClient }
@@ -54,14 +54,14 @@ export function invoiceTools(): McpTool<InvoiceMcpClients>[] {
       title: 'List invoices',
       description:
         'Lists the organization\'s invoices, newest `document_date` first (drafts, which have none yet, before them). Narrow with `from` / `to` (invoice dates, both included; drafts are then left out), with `status`: draft (being prepared, no number yet), finalized (issued, owed), paid or void. ' +
-        'Each invoice has its totals, the amount paid, the `balance_cents` still owed and a `payment_status` (unpaid, partially_paid, paid; not_due for a draft or void invoice), so the answer to "what is unpaid" is one call: ' +
+        'Each invoice has its totals, the amount paid, the `balance_cents` still owed, `refunded_cents` and a `payment_status` (unpaid, partially_paid, paid; partially_refunded or refunded for a paid invoice whose payment was given back in part or in full; not_due for a draft or void invoice), so the answer to "what is unpaid" is one call: ' +
         'filter with `payment_status`, `overdue`, `source`, `fiscal_status`, `customer_id` and `external_number` (exact: find the invoice a number belongs to); filters combine. Money is integer cents. Returns `{ invoices, next }`. ' +
         `${PAGED} Read only.`,
       input: z.object(withPaging(z, {
         ...documentDateRange(z),
         status: z.enum(['draft', 'finalized', 'paid', 'void']).optional().describe('Only invoices in this status.'),
-        payment_status: z.array(z.enum(['unpaid', 'partially_paid', 'paid', 'not_due'])).min(1).optional().describe('Only invoices in one of these payment states. `unpaid` and `partially_paid` are what is still owed; `not_due` is a draft or void invoice.'),
-        overdue: z.boolean().optional().describe('true: only what is owed and past its due date.'),
+        payment_status: z.array(z.enum(PAYMENT_STATUSES)).min(1).optional().describe('Only invoices in one of these payment states. `unpaid` and `partially_paid` are what is still owed; `partially_refunded` and `refunded` were paid and then refunded (they are not owed); `not_due` is a draft or void invoice.'),
+        overdue: z.boolean().optional().describe('true: only what is owed and past its due date (never a paid or refunded invoice).'),
         source: z.enum(['local', 'stripe', 'manual']).optional().describe('`local` was made here, `stripe` mirrors a Stripe invoice, `manual` was entered from a document issued elsewhere.'),
         fiscal_status: z.enum(['not_submitted', 'queued', 'submitted', 'accepted', 'rejected', 'cancelled']).optional().describe('Only invoices in this state with a tax system.'),
         customer_id: z.string().optional().describe('Only this customer\'s invoices: the customer\'s id.'),
@@ -87,7 +87,7 @@ export function invoiceTools(): McpTool<InvoiceMcpClients>[] {
       name: 'invoice_get',
       title: 'Get one invoice',
       description:
-        'Returns one invoice in full: status, the internal number (`number`, `number_text`; null while a draft), `external_number` and `display_number` (the external one if there is one, else the internal), the customer (id and the name as it was when the invoice was drafted), every line, subtotal, tax, total, amount paid, balance, payment status, `document_date` (the invoice date), `due_date`, `paid_date`, `void_date` and `void_reason`, where it came from (`source`, `external_refs`) and every payment recorded on it. ' +
+        'Returns one invoice in full: status, the internal number (`number`, `number_text`; null while a draft), `external_number` and `display_number` (the external one if there is one, else the internal), the customer (id and the name as it was when the invoice was drafted), every line, subtotal, tax, total, amount paid, balance, `refunded_cents`, payment status, `document_date` (the invoice date), `due_date`, `paid_date`, `void_date` and `void_reason`, where it came from (`source`, `external_refs`) and every payment recorded on it, each with its `refunded_cents` and its `refunds` (id, amount, status: pending, succeeded, failed or canceled; only succeeded ones count). A refund does not reduce the amount paid: the invoice stays paid and its `payment_status` says refunded. ' +
         '`ref` is the invoice\'s id or short id. Fails with `not_found` if there is no such invoice. Read only.',
       input: z.object({ ref: REF }),
       access: 'read',

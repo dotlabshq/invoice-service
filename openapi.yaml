@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: invoice-service
-  version: "2.0"
+  version: "2.1"
   description: |
     Accounts receivable: what an organization has billed, and what has been paid
     against it.
@@ -22,10 +22,10 @@ info:
     **Who may do what is org-service's to say.** This service registers its
     actions with org-service at boot (the app `invoice`) and every route names
     the one it needs: `invoice.read`, `invoice.write`, `invoice.finalize`,
-    `invoice.record_payment`, `invoice.void`, `invoice.mirror`,
-    `invoice.fiscal_update`, `invoice.configure`. A credential that only reads
-    (a read-only API token, an agent or key with read access) is refused the
-    last four with `403 forbidden` and `permission`. Until the registration has
+    `invoice.record_payment`, `invoice.refund_record` (2.1), `invoice.void`,
+    `invoice.mirror`, `invoice.fiscal_update`, `invoice.configure`. A credential
+    that only reads (a read-only API token, an agent or key with read access) is
+    refused every action but `invoice.read` with `403 forbidden` and `permission`. Until the registration has
     succeeded everybody is refused.
 
     **Every field is snake_case** (workspace ADR 0003). Until 0.3.0 the names
@@ -43,6 +43,15 @@ info:
     `payment_id` (the pay record it settles): the same one twice changes nothing.
     `payment_status` is derived: `unpaid`, `partially_paid`, `paid`, or `not_due`
     for a draft and a void invoice.
+
+    **Refunds (2.1).** A refund is recorded on one payment entry
+    (`PUT /invoices/{ref}/payments/{payment_id}/refunds/{refund_id}`), on local,
+    manual and mirrored invoices alike. Nothing is reversed: `amount_paid_cents`,
+    `balance_cents` and `status` stay as they are, so a refunded invoice is never
+    owed or overdue. The invoice answers `refunded_cents` (the succeeded refunds)
+    and a paid invoice's `payment_status` is `partially_refunded` or `refunded`
+    (a partially paid one keeps `partially_paid`). No credit note is issued and
+    no number changes.
 
     **Dates (2.0).** Business dates are calendar days `YYYY-MM-DD`, no time, no time zone: `document_date` (the
     invoice date, and the date of a payment), `due_date`, `paid_date` (derived: the day of the payment that settled
@@ -122,9 +131,9 @@ paths:
         - { name: status, in: query, schema: { $ref: "#/components/schemas/Status" } }
         - name: payment_status
           in: query
-          description: One or several, comma-separated.
+          description: One or several, comma-separated (`PaymentStatus`). `paid` leaves out paid invoices that were refunded.
           schema: { type: string, example: "unpaid,partially_paid" }
-        - { name: overdue, in: query, description: "true: finalized (owed) with a due date before today (UTC)", schema: { type: boolean } }
+        - { name: overdue, in: query, description: "true: finalized (owed) with a due date before today (UTC); never a paid or refunded invoice", schema: { type: boolean } }
         - { name: source, in: query, schema: { $ref: "#/components/schemas/Source" } }
         - { name: fiscal_status, in: query, schema: { $ref: "#/components/schemas/FiscalStatus" } }
         - { name: customer_id, in: query, schema: { type: string } }
@@ -449,7 +458,7 @@ paths:
     get:
       tags: [invoices]
       summary: What has been paid against this invoice
-      description: Needs `invoice.read`. Newest first by (`document_date`, `created_at`, `id`).
+      description: Needs `invoice.read`. Its payments and its succeeded refunds (2.1, amount negative), newest first by (`document_date`, `created_at`, `id`).
       parameters:
         - { $ref: "#/components/parameters/From" }
         - { $ref: "#/components/parameters/To" }
@@ -505,6 +514,50 @@ paths:
         "400": { description: "date_before_invoice: the payment's document_date is before the invoice's (not for a mirror)" }
         "409": { description: "not_finalized, or voided" }
 
+  /invoices/{ref}/payments/{payment_id}/refunds/{refund_id}:
+    parameters:
+      - { name: ref, in: path, required: true, schema: { type: string } }
+      - { name: payment_id, in: path, required: true, description: "The `payment_id` the payment was recorded with.", schema: { type: string } }
+      - { name: refund_id, in: path, required: true, description: "The refund's id (Stripe's `re_…`): one refund in the organization.", schema: { type: string, maxLength: 200 } }
+    put:
+      tags: [invoices]
+      summary: Record a refund of a payment, or a change of its status (2.1)
+      description: |
+        Needs `invoice.refund_record`; a service caller (stripe-service, from `charge.refunded`) passes as on the payment route.
+
+        An upsert keyed by `refund_id`. The same body again writes nothing. Statuses are ordered
+        `pending` < `succeeded` < `failed` / `canceled` (final): a status behind the stored one is a late delivery and
+        changes nothing, so deliveries in any order end the same. A succeeded refund can still fail and is then no
+        longer counted. A refund's amount does not change (`409 refund_mismatch`). Only `succeeded` refunds count in
+        `refunded_cents`, and those of one payment never exceed it (`409 refund_exceeds_payment`).
+
+        Works on local, manual and mirrored invoices: a refund is a payment fact. Nothing is reversed: `amount_paid_cents`,
+        `balance_cents` and `status` stay; `refunded_cents` and `payment_status` (`partially_refunded`, `refunded`) say it.
+        No credit note, no number. Answers the invoice with its `payments` and their `refunds`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [amount_cents, status]
+              properties:
+                amount_cents: { type: integer, minimum: 1 }
+                status: { $ref: "#/components/schemas/RefundStatus" }
+                document_date: { type: string, format: date, description: "The day of the refund. Omitted: today (UTC) when the refund is new, the stored day after. Never in the future; not before the payment's day (mirrors exempt)." }
+      responses:
+        "200":
+          description: Recorded (or already so)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  invoice: { $ref: "#/components/schemas/Invoice" }
+        "400": { description: "bad_request, future_document_date, or date_before_payment" }
+        "404": { description: "not_found (the invoice), or payment_not_found (no payment of this payment_id on this invoice)" }
+        "409": { description: "refund_exceeds_payment (with payment_amount_cents, refunded_cents), refund_mismatch, refund_id_taken, or conflict (retry)" }
+
   /invoices/{ref}/void:
     parameters:
       - { name: ref, in: path, required: true, schema: { type: string } }
@@ -515,7 +568,8 @@ paths:
         Needs `invoice.void`.
 
         A draft is deleted rather than voided — nothing was issued. A paid
-        invoice cannot be voided; reverse it instead.
+        invoice cannot be voided; a refund of its payment is recorded on the
+        payment (2.1) and leaves it paid. A credit note is a later decision.
       requestBody:
         content:
           application/json:
@@ -540,7 +594,7 @@ paths:
     get:
       tags: [transactions]
       summary: Money movements in this organization
-      description: Needs `invoice.read`. Every payment recorded here, newest first by (`document_date`, `created_at`, `id`) — the read side billing and ledger consume.
+      description: Needs `invoice.read`. Every payment recorded here and, since 2.1, every succeeded refund (kind `refund`, amount negative; a pending, failed or canceled one moved no money and is not listed), newest first by (`document_date`, `created_at`, `id`) — the read side billing and ledger consume.
       parameters:
         - { $ref: "#/components/parameters/From" }
         - { $ref: "#/components/parameters/To" }
@@ -581,7 +635,12 @@ components:
 
     PaymentStatus:
       type: string
-      enum: [unpaid, partially_paid, paid, not_due]
+      enum: [unpaid, partially_paid, paid, partially_refunded, refunded, not_due]
+      description: "`partially_refunded` / `refunded` (2.1): a paid invoice whose succeeded refunds are part of / all of what was paid. A partially paid invoice with a refund stays `partially_paid`."
+
+    RefundStatus:
+      type: string
+      enum: [pending, succeeded, failed, canceled]
 
     FiscalStatus:
       type: string
@@ -656,7 +715,7 @@ components:
 
     Invoice:
       type: object
-      required: [id, short_id, status, currency, customer_id, lines, subtotal_cents, total_cents, amount_paid_cents, balance_cents, created_at, updated_at, source, external_refs, metadata, tax_cents, payment_status, fiscal]
+      required: [id, short_id, status, currency, customer_id, lines, subtotal_cents, total_cents, amount_paid_cents, balance_cents, refunded_cents, created_at, updated_at, source, external_refs, metadata, tax_cents, payment_status, fiscal]
       properties:
         id: { type: string }
         short_id: { type: string }
@@ -684,8 +743,9 @@ components:
                   amount_cents: { type: integer, description: "quantity × unit_price_cents, rounded to cents." }
         subtotal_cents: { type: integer }
         total_cents: { type: integer }
-        amount_paid_cents: { type: integer }
-        balance_cents: { type: integer }
+        amount_paid_cents: { type: integer, description: Not reduced by a refund. }
+        balance_cents: { type: integer, description: Not raised by a refund. }
+        refunded_cents: { type: integer, description: "2.1: the succeeded refunds of its payments; 0 when none." }
         document_date: { type: [string, "null"], format: date, description: Null while a draft. }
         due_date: { type: [string, "null"], format: date }
         paid_date: { type: [string, "null"], format: date, readOnly: true }
@@ -722,6 +782,19 @@ components:
               reference: { type: [string, "null"] }
               document_date: { type: string, format: date }
               created_at: { type: integer }
+              refunded_cents: { type: integer, description: "2.1: its succeeded refunds." }
+              refunds:
+                type: array
+                description: "2.1: every refund of it, whatever its status, oldest first."
+                items:
+                  type: object
+                  properties:
+                    refund_id: { type: string }
+                    amount_cents: { type: integer, description: Positive. }
+                    status: { $ref: "#/components/schemas/RefundStatus" }
+                    document_date: { type: string, format: date }
+                    created_at: { type: integer }
+                    updated_at: { type: integer }
 
     Numbering:
       type: object
@@ -735,7 +808,7 @@ components:
 
     Transaction:
       type: object
-      description: One money movement. `kind` is `payment` today.
+      description: One money movement. `kind` is `payment`, or `refund` (2.1, a succeeded refund, amount negative).
       properties:
         id: { type: string }
         invoice_id: { type: string }
@@ -747,8 +820,9 @@ components:
         currency: { type: string }
         method: { type: [string, "null"] }
         reference: { type: [string, "null"] }
-        payment_id: { type: [string, "null"] }
-        document_date: { type: string, format: date, description: The day of the payment. }
+        payment_id: { type: [string, "null"], description: "For a refund: the payment it gives back." }
+        refund_id: { type: [string, "null"], description: "2.1: kind `refund` only." }
+        document_date: { type: string, format: date, description: The day of the payment (or refund). }
         created_at: { type: integer }
 
     ServiceManifest:

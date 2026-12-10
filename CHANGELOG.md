@@ -2,6 +2,38 @@
 
 invoice-service and `@baseworks/invoice` are versioned together.
 
+## 2.1.0
+
+An invoice shows that its payment was refunded (December release plan, wave 1; stripe-service 1.6.0 calls it from
+`charge.refunded`). Additive; see "Refunds (2.1)" in the [README](./README.md#refunds-21).
+
+- `PUT /invoices/:ref/payments/:payment_id/refunds/:refund_id { amount_cents, status, document_date? }` — an upsert keyed by
+  `refund_id` on the payment entry `payment_id`, for local, manual and mirrored invoices. Idempotent (the same body writes
+  nothing) and order-proof (`pending` < `succeeded` < `failed` / `canceled`; a status behind the stored one changes nothing).
+  `404 payment_not_found`, `409 refund_exceeds_payment` (succeeded refunds of a payment above its amount), `409 refund_mismatch`
+  (a refund's amount changed), `409 refund_id_taken`, `400 date_before_payment` (mirrors exempt), future dates refused.
+  New permission `invoice.refund_record` (member, write), registered with org-service at boot; service callers pass as on the
+  payment route.
+- The invoice answers `refunded_cents`; `payments[]` on `GET /invoices/:ref` answers `refunded_cents` and `refunds[]`.
+  `payment_status` gains `partially_refunded` and `refunded` for a paid invoice with succeeded refunds. **Nothing is reversed**:
+  `amount_paid_cents`, `balance_cents` and `status` (`paid`) stay, so a refunded invoice is never unpaid or overdue. A
+  partially paid invoice with a refund keeps `partially_paid`. Invoices without refunds (all older ones) read `refunded_cents: 0`.
+- `GET /invoices?payment_status=refunded|partially_refunded`. **Changed meaning:** `payment_status=paid` (and the derived value)
+  no longer covers a paid invoice that has succeeded refunds; ask for `paid,partially_refunded,refunded` to get them all.
+  `status=paid` is unchanged.
+- Event `InvoicePaymentRefundRecorded`; a succeeded refund is a transaction of kind `refund` (amount negative, `refund_id`,
+  `document_date`) in `/transactions` and `/invoices/:ref/payments`. `TransactionRecorded` gains `refund_id`, `refund_status`;
+  `PaymentRecorded` gains `refund_state`. New read-model columns (`refunded_cents`, `refund_state`, `refunds`; `refund_id`,
+  `refund_status`) are added at boot.
+- **No credit note and no change to numbers**: a credit note is a separate, later decision (accounting's).
+- Client `recordRefund(ref, payment_id, refund_id, input)`, types `RecordRefundInput`, `InvoiceRefund`, `RefundStatus`,
+  `PAYMENT_STATUSES`, `REFUND_STATUSES`; the list filter takes the new values; GraphQL `refundedCents`. MCP: `invoice_get` and
+  `invoice_list` describe the fields and `invoice_list` takes the new filter values; **no MCP tool records a refund** (still 12
+  tools). CLI: `get` shows the refunded amount, the payment status and each refund; `--payment-status` takes the new values.
+- Manifest capability `refunds`; `api_version` stays 2.0 (additive).
+- **No rollback once a refund event is written:** a 2.0 service does not fold `InvoicePaymentRefundRecorded` and would show
+  the invoice as plainly paid. Deploy the service before stripe-service 1.6.0.
+
 ## 2.0.0
 
 Workspace ADR 0010: one business date per document, and two invoice numbers with two names. **Read "Upgrading to 2.0" in

@@ -45,6 +45,7 @@ under `/api`.
 | `PATCH` | `/invoices/:ref` | `invoice.write` — edit a draft |
 | `POST` | `/invoices/:ref/finalize` | `invoice.finalize` — assign number + freeze |
 | `POST` | `/invoices/:ref/payments` | `invoice.record_payment` — record a payment |
+| `PUT` | `/invoices/:ref/payments/:payment_id/refunds/:refund_id` | `invoice.refund_record` — record a refund of that payment, or a change of its status (2.1) |
 | `POST` | `/invoices/:ref/void` | `invoice.void` — void |
 | `GET` | `/invoices/:ref/payments` | `invoice.read` — this invoice's transactions |
 | `GET` | `/transactions` | `invoice.read` — the org's whole payment ledger |
@@ -138,17 +139,59 @@ the same person's session, read-only token and agent get different answers.
 | `invoice.write` | member | write | drafting, editing a draft |
 | `invoice.finalize` | member | write | issuing a draft (number, frozen) |
 | `invoice.record_payment` | member | write | recording money received |
+| `invoice.refund_record` | member | write | recording that a payment was given back, or that such a refund moved (2.1) |
 | `invoice.void` | member | write | cancelling an issued invoice |
 | `invoice.mirror` | member | write | the mirror upsert (stripe-service, a person's hand-entered documents) |
 | `invoice.fiscal_update` | admin | write | the fiscal state, and the external number of an issued invoice; nobody gets it by being able to write |
 | `invoice.configure` | admin | write | the numbering series |
 
 A read-only credential (a read-only API token, an agent or key with read access) can read and never write. A service token
-is a plane caller acting as itself (stripe-service records payments this way): it is not asked about, and which services may
+is a plane caller acting as itself (stripe-service records payments and refunds this way): it is not asked about, and which services may
 do what is not narrowed yet.
 
 Who is acting is on every event: each emit carries the audit envelope of the request (`auditOf(c, { org_id })`), and the
 event's `actor` is `user:<id>`, `agent:<name>@<handle>`, `machine:<key>@<org>` or `service:<name>`.
+
+## Refunds (2.1)
+
+A refund made in the provider (Stripe's `charge.refunded`, which stripe-service 1.6.0 forwards) or by hand reaches the
+invoice it paid. The shape is the smallest useful one:
+
+- **Recorded on the payment.** `PUT /invoices/:ref/payments/:payment_id/refunds/:refund_id { amount_cents, status, document_date? }`,
+  where `payment_id` is the one the payment was recorded with (`POST /invoices/:ref/payments`). `status` is `pending`,
+  `succeeded`, `failed` or `canceled`; only `succeeded` refunds count. Unknown payment: `404 payment_not_found`. Local, manual
+  **and mirrored** invoices take it: a mirror's document is the provider's, but a refund, like the payment entry before it, is
+  a payment fact.
+- **Idempotent and order-proof.** An upsert keyed by `refund_id`: the same body again writes nothing (an omitted
+  `document_date` keeps the stored day), a status change writes one event. Statuses are ordered `pending` < `succeeded` <
+  `failed` / `canceled` (final), and one behind the stored status is a late delivery that changes nothing, so the end state
+  does not depend on the order the webhooks came in. A succeeded refund can still fail (the bank returns it) and is then no
+  longer counted. A refund's amount does not change (`409 refund_mismatch`); a `refund_id` is one refund in the organization
+  (`409 refund_id_taken`).
+- **Never more than the payment.** The succeeded refunds of one payment add up to at most its amount
+  (`409 refund_exceeds_payment`, with `payment_amount_cents` and `refunded_cents`). The invoice's row holds its refunds and the
+  event is written at the version the decision read, so two refunds racing cannot both pass.
+- **Nothing is reversed.** `amount_paid_cents`, `balance_cents` and `status` stay: a refunded invoice is still `paid`, so it is
+  never listed as unpaid or overdue. The invoice answers `refunded_cents` (the succeeded refunds), and a paid invoice's
+  `payment_status` is `partially_refunded`, or `refunded` once they reach the amount paid. **A partially paid invoice with a
+  refund keeps `partially_paid`** (it is still owed; `refunded_cents` shows the refund). `GET /invoices/:ref` lists each
+  payment's `refunded_cents` and `refunds[]`. `?payment_status=refunded,partially_refunded` filters by them, and `paid` no
+  longer returns paid invoices that were refunded.
+- **Dates** (ADR 0010): `document_date` absent is today (UTC), a future one is refused, and it is not before the payment's day
+  (`400 date_before_payment`); mirrors are exempt from the order rule, as in 2.0.
+- **The ledger.** A succeeded refund is a transaction of kind `refund` with a negative amount and its `document_date` in
+  `/transactions` and `/invoices/:ref/payments` (one row per `refund_id`, following its status; pending, failed and canceled
+  refunds moved no money and are not listed there). The invoice is written first; a ledger write a crash left behind is
+  written by the next delivery of that refund.
+- **Event** `InvoicePaymentRefundRecorded` on the invoice (`refund_id`, `payment_id`, `amount_cents`, `status`,
+  `previous_status`, `document_date`, and the invoice's absolute `refunded_cents`, `refund_state`, `refunds`);
+  `TransactionRecorded` of kind `refund` gains `refund_id`, `refund_status`; `PaymentRecorded` gains `refund_state`.
+- **No credit note and no number.** Recording a refund issues no document, voids nothing and changes no number. Whether a
+  refund should also produce a credit note (an e-Fatura iade faturası, say) is a separate, later decision, waiting on
+  accounting; billing does nothing automatically either.
+
+Once a refund event is written there is no rollback to 2.0: a 2.0 service does not fold `InvoicePaymentRefundRecorded` and
+reads the invoice as plainly paid.
 
 ## One record per invoice, whatever its source (1.1.0)
 
@@ -171,7 +214,8 @@ a boolean or null each), `tax_cents`, `fiscal` and a derived `payment_status`.
   `payments`), and paid status and `amount_paid_cents` follow from them. If a call dies between its two writes the retry
   finishes it. Allowed on mirrors too: it is how a Stripe payment reaches its mirror, and a mirror takes the amount the
   provider says (it may differ from the total).
-- **`payment_status`** is `unpaid`, `partially_paid`, `paid`, or `not_due` (a draft and a void invoice). The list shows it on
+- **`payment_status`** is `unpaid`, `partially_paid`, `paid`, or `not_due` (a draft and a void invoice); since 2.1 also
+  `partially_refunded` and `refunded` (see Refunds). The list shows it on
   every row and filters by it, by `overdue=true` (finalized, so owed, with a due date before today), `source`, `fiscal_status`
   and `customer_id`.
 - **Fiscal state** (`not_submitted`, `queued`, `submitted`, `accepted`, `rejected`, `cancelled`) is changed only through
@@ -285,13 +329,13 @@ with the fallback) and after org-service, which must know how to register apps.
 
 `@baseworks/invoice/mcp` exports `invoiceTools()` for an MCP server built with `@baseworks/mcp` (`invoice_list`,
 `invoice_get`, `invoice_numbering`, `invoice_transactions`, `invoice_create`, `invoice_update`, `invoice_finalize`,
-`invoice_set_external_number`, `invoice_clear_external_number`, `invoice_record_payment`, `invoice_configure_numbering`, `invoice_void`). See the [client README](./clients/ts/README.md). mcp-service has not composed them yet.
+`invoice_set_external_number`, `invoice_clear_external_number`, `invoice_record_payment`, `invoice_configure_numbering`, `invoice_void`). See the [client README](./clients/ts/README.md). mcp-service has not composed them yet. There is no tool to record a refund: refunds come from stripe-service (or a person, through the API); `invoice_get` and `invoice_list` show them.
 
 ## Tests
 
 `pnpm test`: the principal matrix (every write route × every kind of principal, refused writes store nothing), the audit
 envelope per kind, old-shaped events beside new ones, the surfaces, the source grep, and
-`src/__tests__/e2e/realm.e2e.test.ts`: real auth, iam, org and customers in one process.
+`src/__tests__/e2e/realm.e2e.test.ts`: real auth, iam, org and customers in one process. `refunds.test.ts` covers 2.1.
 
 ## Run
 

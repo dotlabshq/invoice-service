@@ -16,6 +16,7 @@ export const typeDefs = /* GraphQL */ `
     totalCents: Int!
     amountPaidCents: Int!
     balanceCents: Int!
+    refundedCents: Int!
     documentDate: String
     dueDate: String
     createdAt: Float!
@@ -70,6 +71,7 @@ export const resolvers = {
     totalCents: (p: Invoice) => p.total_cents,
     amountPaidCents: (p: Invoice) => p.amount_paid_cents,
     balanceCents: (p: Invoice) => p.balance_cents,
+    refundedCents: (p: Invoice) => p.refunded_cents ?? 0,
     documentDate: (p: Invoice) => p.document_date,
     dueDate: (p: Invoice) => p.due_date,
     createdAt: (p: Invoice) => p.created_at,

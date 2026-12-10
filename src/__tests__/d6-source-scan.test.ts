@@ -29,6 +29,8 @@ const ALLOWED: Array<{ line: RegExp; reason: string }> = [
   { line: /msBounds\('created_at', range\)/, reason: 'legacy rows only: the window of a list, over payments recorded before 2.0 (the same instant as above, as a range of days)' },
   { line: /unpaidDay/, reason: 'legacy rows only: the payment that settled an invoice paid before 2.0 (it has no paid date) is the last one recorded, by created_at; rows from 2.0 carry paid_date' },
   { line: /take<TransactionRow>\(orgId, 'transactions', both\(\{ invoice_id: \{ eq: row\.id \} \}, \{ kind: \{ eq: 'payment' \} \}\), \['-created_at', '-id'\]/, reason: 'healPayment sums amounts: the order is irrelevant, the sort only pages' },
+  { line: /created_at: current\?\.created_at \?\? now, updated_at: now/, reason: 'audit (2.1): a refund entry keeps the instant it was first recorded and the last it changed; its day is document_date' },
+  { line: /^at: entry\.created_at,/, reason: 'audit (2.1): a refund\'s ledger row keeps the instant the refund was first recorded (its created_at), whatever status moved since' },
   { line: /'-created_at', '-id'\]/, reason: 'D3: created_at only breaks ties inside one document date, or orders rows that have no document date (drafts, legacy rows of one day)' },
   { line: /document_date: '-document_date'|\['-document_date', '-created_at', '-id'\]/, reason: 'D3: the list order (document_date, created_at, id)' },
 ]

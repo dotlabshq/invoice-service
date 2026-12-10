@@ -175,7 +175,7 @@ describe('a mirror is read-only through the API', () => {
     // a later replace by the provider keeps what the entries say
     const again = await json(await mirror({ provider_updated_at: 300 }))
     expect(again.invoice).toMatchObject({ status: 'paid', amount_paid_cents: 990 })
-    expect((await get(id)).payments).toEqual([{ payment_id: 'pay_1', amount_cents: 990, currency: 'USD', method: 'stripe', reference: 'pi_1', document_date: expect.any(String), created_at: expect.any(Number) }])
+    expect((await get(id)).payments).toEqual([{ payment_id: 'pay_1', amount_cents: 990, currency: 'USD', method: 'stripe', reference: 'pi_1', document_date: expect.any(String), created_at: expect.any(Number), refunded_cents: 0, refunds: [] }])
   })
 
   it('a payment may arrive before the provider says paid, and after: the same result', async () => {
@@ -425,7 +425,7 @@ describe('old events fold with the new defaults', () => {
     expect(inv).toMatchObject({
       source: 'local', external_refs: [], metadata: {}, tax_cents: 0, fiscal: null, number: 1, status: 'finalized', amount_paid_cents: 200, balance_cents: 300, payment_status: 'partially_paid',
     })
-    expect(inv.payments).toEqual([{ payment_id: expect.any(String), amount_cents: 200, currency: 'EUR', method: 'bank', reference: 'old-ref', document_date: '1970-01-01', created_at: 3 }])
+    expect(inv.payments).toEqual([{ payment_id: expect.any(String), amount_cents: 200, currency: 'EUR', method: 'bank', reference: 'old-ref', document_date: '1970-01-01', created_at: 3, refunded_cents: 0, refunds: [] }])
     // and the new verbs work on it: a payment_id payment, a fiscal state, the filters
     expect((await app.post(`/api/invoices/${id}/payments`, { amount_cents: 300, payment_id: 'pay_new' })).status).toBe(200)
     expect((await put(`/invoices/${id}/fiscal`, { status: 'queued' })).status).toBe(200)

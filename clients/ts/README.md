@@ -76,6 +76,28 @@ The CLI lists with `--payment-status unpaid,partially_paid`, `--overdue`, `--sou
 a PAYMENT column. A mirror (`source: stripe | manual`) is read-only except through `mirror`: `update`, `finalize` and `void`
 throw `InvoiceError` `409 mirrored`.
 
+### 2.1.0: refunds
+
+```ts
+// a refund of the payment recorded with payment_id 'pay_…': an upsert keyed by refund_id; the same body again writes nothing
+await invoices.recordRefund(id, 'pay_…', 're_…', { amount_cents: 300, status: 'pending' })
+const inv = await invoices.recordRefund(id, 'pay_…', 're_…', { amount_cents: 300, status: 'succeeded', document_date: '2026-12-09' })
+inv.refunded_cents          // 300: the succeeded refunds
+inv.payment_status          // 'partially_refunded' (or 'refunded'); a partially paid invoice stays 'partially_paid'
+inv.status, inv.amount_paid_cents, inv.balance_cents   // unchanged: nothing is reversed, the invoice stays paid
+inv.payments![0]!.refunds   // [{ refund_id, amount_cents, status, document_date, created_at, updated_at }]
+
+await invoices.list({ payment_status: ['refunded', 'partially_refunded'] })   // `paid` no longer returns refunded ones
+```
+
+`status` is `pending`, `succeeded`, `failed` or `canceled` (`REFUND_STATUSES`); a status behind the stored one is ignored, so
+deliveries in any order end the same. `InvoiceError` `404 payment_not_found`, `409 refund_exceeds_payment`,
+`409 refund_mismatch`, `409 refund_id_taken`. Needs `invoice.refund_record`. `PAYMENT_STATUSES` lists every payment status.
+Transactions of kind `refund` (succeeded refunds, amount negative, `refund_id`) appear in `transactions()`. No credit note is
+made and no number changes. The CLI shows `refunded` and each refund on `get` (and a REFUNDED column with `-o wide`), and
+`--payment-status` takes the new values. MCP: `invoice_get` and `invoice_list` show the fields and `invoice_list` takes the
+new filter values; there is no tool that records a refund.
+
 ## Upgrading to 2.0
 
 The full list of renamed fields and changed rules is in the [service README](../../README.md#upgrading-to-20). For a caller:
@@ -167,7 +189,7 @@ optional peer.
 
 The list tools are paged: `limit` (default 100, max 500) and `cursor` in, `next` out (null when there is nothing more). `offset` is still accepted for one release (not together with `cursor`).
 
-`invoice_create` and `invoice_finalize` take `external_number`; `invoice_list` takes the same filters as the client (`external_number` too); `invoice_record_payment` takes `payment_id` and `document_date`; `invoice_void` takes `void_date`; `invoice_list` and `invoice_transactions` take `from` / `to`. There is no tool for the mirror upsert or the fiscal state: those are for services and for the tax-system extension. The external-number tools take the fiscal permission, as that is fiscal identity.
+`invoice_create` and `invoice_finalize` take `external_number`; `invoice_list` takes the same filters as the client (`external_number` too); `invoice_record_payment` takes `payment_id` and `document_date`; `invoice_void` takes `void_date`; `invoice_list` and `invoice_transactions` take `from` / `to`. There is no tool for the mirror upsert, the fiscal state or recording a refund (2.1): those are for services and for the tax-system extension. The external-number tools take the fiscal permission, as that is fiscal identity.
 
 A tool is a thin wrapper over the same client, so it can never do what the API would refuse, and `permission` is the name
 the service registered with org-service, used to hide a tool from somebody who may not use it. Money is integer cents; a

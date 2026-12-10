@@ -99,7 +99,7 @@ describe('1.1.0: the list filters, the mirror, the fiscal state', () => {
   const g = (async (url: string, init?: RequestInit) => {
     sent.push({ method: init?.method ?? 'GET', url: String(url), body: init?.body ? JSON.parse(String(init.body)) : undefined })
     if (String(url).includes('/mirror')) return new Response(JSON.stringify({ invoice: INVOICE, created: true }))
-    if (init?.method === 'POST') return new Response(JSON.stringify({ invoice: INVOICE }))
+    if (init?.method === 'POST' || String(url).includes('/refunds/')) return new Response(JSON.stringify({ invoice: INVOICE }))
     if (String(url).includes('/fiscal')) return new Response(JSON.stringify({ invoice: { ...INVOICE, fiscal: { status: 'queued' } } }))
     return new Response(JSON.stringify({ invoices: [INVOICE] }))
   }) as unknown as typeof fetch
@@ -189,6 +189,15 @@ describe('1.1.0: the list filters, the mirror, the fiscal state', () => {
     sent.length = 0
     await c().recordPayment('i1', { amount_cents: 5, payment_id: 'pay_1' })
     expect(sent[0]!.body).toEqual({ amount_cents: 5, payment_id: 'pay_1' })
+  })
+  it('2.1: recordRefund puts the refund at the payment, the ids escaped; the list takes the refund states', async () => {
+    sent.length = 0
+    await c().recordRefund('i1', 'pi_1/x', 're_1', { amount_cents: 5, status: 'succeeded', document_date: '2026-12-01' })
+    await c().list({ payment_status: ['refunded', 'partially_refunded'] })
+    expect(sent.map((s) => [s.method, s.url.replace('http://i.test/api', ''), s.body])).toEqual([
+      ['PUT', '/invoices/i1/payments/pi_1%2Fx/refunds/re_1', { amount_cents: 5, status: 'succeeded', document_date: '2026-12-01' }],
+      ['GET', '/invoices?payment_status=refunded%2Cpartially_refunded', undefined],
+    ])
   })
 })
 

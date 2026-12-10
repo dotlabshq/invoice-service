@@ -88,6 +88,23 @@ export const InvoiceEvents = defineAggregate('invoice', {
     payment_id: z.string().optional(), // 1.1.0: the pay record this settles; the idempotency key when present
     document_date: z.string().optional(), // 2.0: the day of the payment
     paid_date: z.string().optional(), // 2.0: present when `status` is `paid`: the day of the payment that settled it
+    refund_state: z.string().optional(), // 2.1: 'none' | 'partial' | 'full', recomputed with the new amount paid
+    at: z.number().int(),
+  }),
+  // 2.1. A refund of one payment entry (`payment_id`), keyed by `refund_id`: recorded, or its status changed. A payment
+  // fact, so mirrors take it too. `amount_paid_cents` and `status` are not touched: the invoice stays paid, and says it
+  // was refunded. `refunds` is every refund of the invoice after this one (JSON array, absolute like every event here);
+  // `refunded_cents` is the sum of the succeeded ones and `refund_state` compares it with `amount_paid_cents`.
+  InvoicePaymentRefundRecorded: z.object({
+    refund_id: z.string().min(1),
+    payment_id: z.string().min(1),
+    amount_cents: z.number().int(), // positive
+    status: z.string(), // REFUND_STATUSES
+    previous_status: z.string().optional(), // absent the first time
+    document_date: z.string(),
+    refunded_cents: z.number().int(),
+    refund_state: z.string(), // 'none' | 'partial' | 'full'
+    refunds: z.string(), // JSON array of InvoiceRefundEntry
     at: z.number().int(),
   }),
   InvoiceVoided: z.object({
@@ -181,6 +198,8 @@ export const NumberingEvents = defineAggregate('numbering', {
 
 export const FISCAL_STATUSES = ['not_submitted', 'queued', 'submitted', 'accepted', 'rejected', 'cancelled'] as const
 export type FiscalStatus = (typeof FISCAL_STATUSES)[number]
+// 2.1. Where a refund stands (defined with the wire types, so the client does not load this module).
+export { REFUND_STATUSES, type RefundStatus } from './types.js'
 export const INVOICE_SOURCES = ['local', 'stripe', 'manual'] as const
 export type InvoiceSource = (typeof INVOICE_SOURCES)[number]
 
@@ -188,8 +207,9 @@ export type InvoiceSource = (typeof INVOICE_SOURCES)[number]
  * The transaction ledger — one stream (and one read-model row) PER money movement,
  * unlike the invoice's cached `amount_paid`. A payment emits BOTH `PaymentRecorded`
  * (on the invoice, to keep its balance/status fast) AND `TransactionRecorded` (here,
- * a durable per-payment record). `kind` is 'payment' today; 'refund' / 'adjustment'
- * extend it later without touching the invoice aggregate.
+ * a durable per-payment record). `kind` is 'payment', or since 2.1 'refund': one stream per `refund_id`, its amount
+ * negative, written again when the refund's status changes (the invoice's `InvoicePaymentRefundRecorded` decides; this
+ * row follows it). 'adjustment' is not used.
  */
 export const TransactionKind = z.enum(['payment', 'refund', 'adjustment'])
 export type TransactionKind = z.infer<typeof TransactionKind>
@@ -207,6 +227,8 @@ export const TransactionEvents = defineAggregate('transaction', {
     reference: z.string(),
     payment_id: z.string().optional(), // 1.1.0
     document_date: z.string().optional(), // 2.0: the day of the payment; before it, the day of `at`
+    refund_id: z.string().optional(), // 2.1: kind 'refund' only
+    refund_status: z.string().optional(), // 2.1: kind 'refund' only (REFUND_STATUSES)
     at: z.number().int(),
   }),
 })

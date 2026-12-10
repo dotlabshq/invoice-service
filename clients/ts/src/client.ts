@@ -12,10 +12,12 @@ import type {
   UpdateInvoiceInput,
   FinalizeInvoiceInput,
   RecordPaymentInput,
+  RecordRefundInput,
   VoidInvoiceInput,
   DocumentDateRangeInput,
 } from './types.js'
 
+export { PAYMENT_STATUSES, REFUND_STATUSES } from './types.js'
 export type {
   Invoice,
   InvoiceRow,
@@ -28,6 +30,10 @@ export type {
   FiscalInput,
   FiscalStatus,
   InvoicePayment,
+  InvoiceRefund,
+  InvoiceRefundEntry,
+  RecordRefundInput,
+  RefundStatus,
   InvoiceSource,
   ListInvoicesOptions,
   Metadata,
@@ -232,6 +238,18 @@ export class InvoiceClient {
   }
   async recordPayment(ref: string, input: RecordPaymentInput): Promise<Invoice> {
     const { invoice } = await this.api<{ invoice: Invoice }>('POST', `/invoices/${ref}/payments`, newNamesOnPayment(input))
+    return oldNamesOnInvoice(invoice)
+  }
+  /**
+   * Record a refund of the payment `payment_id` of this invoice, or a change of its status (2.1): an upsert keyed by
+   * `refund_id`. The same body again writes nothing, and a status that is behind the stored one (a `pending` arriving
+   * after `succeeded`) is ignored. The invoice stays `paid`: `refunded_cents` and `payment_status`
+   * (`partially_refunded`, `refunded`) say it was refunded. `404 payment_not_found`, `409 refund_exceeds_payment`,
+   * `409 refund_mismatch`, `409 refund_id_taken`. Needs `invoice.refund_record`.
+   */
+  async recordRefund(ref: string, payment_id: string, refund_id: string, input: RecordRefundInput): Promise<Invoice> {
+    const path = `/invoices/${ref}/payments/${encodeURIComponent(payment_id)}/refunds/${encodeURIComponent(refund_id)}`
+    const { invoice } = await this.api<{ invoice: Invoice }>('PUT', path, input)
     return oldNamesOnInvoice(invoice)
   }
   /** `void_date` defaults to today (UTC) server-side. */

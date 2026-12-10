@@ -33,6 +33,7 @@ type InvoiceRow = {
   total_cents: number
   amount_paid_cents: number
   balance_cents: number
+  refunded_cents?: number
   created_at?: number
   document_date?: string | null
   due_date?: string | null
@@ -79,7 +80,7 @@ const filterOptions = (c: Command): Command =>
   c.option('--status <status>', 'Filter: draft | finalized | paid | void')
     .option('--from <date>', 'Invoice date on or after, YYYY-MM-DD')
     .option('--to <date>', 'Invoice date on or before, YYYY-MM-DD')
-    .option('--payment-status <list>', 'unpaid | partially_paid | paid | not_due (comma-separated)')
+    .option('--payment-status <list>', 'unpaid | partially_paid | paid | partially_refunded | refunded | not_due (comma-separated)')
     .option('--overdue', 'Owed, with a due date in the past')
     .option('--source <source>', 'local | stripe | manual')
     .option('--fiscal-status <status>', 'not_submitted | queued | submitted | accepted | rejected | cancelled')
@@ -114,6 +115,7 @@ export function buildInvoiceCommand(deps: InvoiceCliDeps): Command {
         { key: 'customer_name', label: 'CUSTOMER', fmt: (v, r) => (v as string) ?? (r as InvoiceRow).customer_id },
         { key: 'total_cents', label: 'TOTAL', fmt: (v, r) => fmtMoney(v as number, (r as InvoiceRow).currency) },
         { key: 'balance_cents', label: 'BALANCE', fmt: (v, r) => fmtMoney(v as number, (r as InvoiceRow).currency) },
+        { key: 'refunded_cents', label: 'REFUNDED', wide: true, fmt: (v, r) => fmtMoney((v as number | undefined) ?? 0, (r as InvoiceRow).currency) },
         { key: 'source', label: 'SOURCE', wide: true, fmt: (v) => (v as string) ?? 'local' },
         { key: 'created_at', label: 'CREATED', wide: true, fmt: (v) => fmtDate(v as number) },
         { key: 'id', label: 'FULL ID', wide: true },
@@ -206,8 +208,24 @@ export function buildInvoiceCommand(deps: InvoiceCliDeps): Command {
             ['total', fmtMoney(inv['total_cents'] as number, cur)],
             ['paid', fmtMoney(inv['amount_paid_cents'] as number, cur)],
             ['balance', fmtMoney(inv['balance_cents'] as number, cur)],
+            ...((inv['refunded_cents'] as number | undefined) ? [['refunded', fmtMoney(inv['refunded_cents'] as number, cur)] as [string, string]] : []),
+            ['payment', String(inv['payment_status'] ?? '')],
             ['full_id', String(inv['id'])],
           ])
+          // 2.1: each payment's refunds, whatever their status (only succeeded ones count in `refunded`)
+          type Refund = { refund_id: string; amount_cents: number; status: string; document_date: string; payment_id: string }
+          const refunds: Refund[] = ((inv['payments'] as Array<{ payment_id: string; refunds?: Array<Omit<Refund, 'payment_id'>> }> | undefined) ?? [])
+            .flatMap((p) => (p.refunds ?? []).map((r) => ({ ...r, payment_id: p.payment_id })))
+          if (refunds.length) {
+            console.log(`  ${clr.dim}── refunds ──${clr.reset}`)
+            table(refunds, [
+              { key: 'refund_id', label: 'REFUND' },
+              { key: 'payment_id', label: 'PAYMENT' },
+              { key: 'document_date', label: 'DATE' },
+              { key: 'status', label: 'STATUS' },
+              { key: 'amount_cents', label: 'AMOUNT', fmt: (v) => fmtMoney(v as number, cur) },
+            ] as ColDef<Refund>[])
+          }
         }, 'id')
       }),
   )

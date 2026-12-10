@@ -3,6 +3,10 @@ import type { FiscalStatus, InvoiceSource, InvoiceStatus } from './events.js'
 export type { DocumentDate } from '@baseworks/core/document-date'
 export type { FiscalStatus, InvoiceSource, InvoiceStatus } from './events.js'
 
+/** 2.1. Where a refund stands. Only `succeeded` counts in `refunded_cents`; `failed` and `canceled` are final. */
+export const REFUND_STATUSES = ['pending', 'succeeded', 'failed', 'canceled'] as const
+export type RefundStatus = (typeof REFUND_STATUSES)[number]
+
 // ── read-model row (snake_case — foldbase read_invoices table) ────────────────
 
 export interface InvoiceRow {
@@ -46,6 +50,23 @@ export interface InvoiceRow {
   paid_date: string | null
   void_date: string | null
   void_reason: string | null
+  // 2.1: NULL on rows that never had a refund (read as 0, none, [])
+  refunded_cents: number | null
+  refund_state: string | null // 'none' | 'partial' | 'full'
+  refunds: string | null // JSON array of InvoiceRefundEntry
+}
+
+/** One refund as the invoice row holds it (2.1). `amount_cents` is positive. */
+export interface InvoiceRefundEntry {
+  refund_id: string
+  payment_id: string
+  amount_cents: number
+  status: RefundStatus
+  document_date: string
+  /** First recorded (epoch millis). */
+  created_at: number
+  /** Last changed (epoch millis). */
+  updated_at: number
 }
 
 // ── REST DTOs (snake_case, as every service in the realm speaks: ADR-0003) ───
@@ -91,14 +112,30 @@ export interface ExternalRef {
 
 export type Metadata = Record<string, string | number | boolean | null>
 
-/** `unpaid`, `partially_paid`, `paid`; `not_due` for a draft and a void invoice. Derived, never stored. */
-export type PaymentStatus = 'unpaid' | 'partially_paid' | 'paid' | 'not_due'
+/**
+ * `unpaid`, `partially_paid`, `paid`; `not_due` for a draft and a void invoice. Derived, never stored.
+ * 2.1: a paid invoice with succeeded refunds reads `partially_refunded`, or `refunded` once they reach the amount paid.
+ * A partially paid invoice with a refund keeps `partially_paid` (`refunded_cents` shows the refund).
+ */
+export type PaymentStatus = 'unpaid' | 'partially_paid' | 'paid' | 'partially_refunded' | 'refunded' | 'not_due'
+export const PAYMENT_STATUSES = ['unpaid', 'partially_paid', 'paid', 'partially_refunded', 'refunded', 'not_due'] as const satisfies readonly PaymentStatus[]
 
 export interface Fiscal {
   status: FiscalStatus
   system: string | null
   external_id: string | null
   message: string | null
+  updated_at: number
+}
+
+/** One refund of a payment, as `GET /invoices/:ref` lists them under the payment (2.1). */
+export interface InvoiceRefund {
+  refund_id: string
+  /** Positive: what was (or is being) given back. */
+  amount_cents: number
+  status: RefundStatus
+  document_date: DocumentDate
+  created_at: number
   updated_at: number
 }
 
@@ -113,6 +150,10 @@ export interface InvoicePayment {
   document_date: DocumentDate
   /** When it was recorded (epoch millis): audit and the order inside one day. */
   created_at: number
+  /** 2.1: the sum of its succeeded refunds. */
+  refunded_cents: number
+  /** 2.1: every refund of it, whatever its status, oldest first. */
+  refunds: InvoiceRefund[]
 }
 
 export interface InvoiceDto {
@@ -127,9 +168,12 @@ export interface InvoiceDto {
   lines: InvoiceLineDto[]
   subtotal_cents: number
   total_cents: number
+  /** Not reduced by a refund. */
   amount_paid_cents: number
-  /** total_cents − amount_paid_cents (0 for draft/void semantics aside). */
+  /** total_cents − amount_paid_cents (0 for draft/void semantics aside). Not raised by a refund. */
   balance_cents: number
+  /** 2.1: the sum of the succeeded refunds of its payments; 0 for an invoice that has none. */
+  refunded_cents: number
   /** The invoice date (calendar day); `null` while a draft. Every period, number and list window follows it. */
   document_date: DocumentDate | null
   due_date: DocumentDate | null
@@ -247,6 +291,15 @@ export interface RecordPaymentInput {
   amountCents?: number
 }
 
+/** `PUT /invoices/:ref/payments/:payment_id/refunds/:refund_id` (2.1). The same body again writes nothing. */
+export interface RecordRefundInput {
+  /** Positive integer cents. A refund's amount does not change. */
+  amount_cents: number
+  status: RefundStatus
+  /** The day of the refund, `YYYY-MM-DD`; defaults to today (UTC) when first recorded, and is kept after; a future date is refused. */
+  document_date?: DocumentDate | string
+}
+
 export interface VoidInvoiceInput {
   /** `YYYY-MM-DD`; defaults to today (UTC); a future date is refused. */
   void_date?: DocumentDate | string
@@ -268,7 +321,7 @@ export interface ListInvoicesOptions {
   status?: string
   /** One or several (an array is sent comma-separated). */
   payment_status?: PaymentStatus | PaymentStatus[]
-  /** Unpaid or partially paid, with a due date before today (UTC). */
+  /** Unpaid or partially paid, with a due date before today (UTC). Never a paid or refunded invoice. */
   overdue?: boolean
   source?: InvoiceSource
   fiscal_status?: FiscalStatus
@@ -364,6 +417,9 @@ export interface TransactionRow {
   payment_id: string | null
   /** 2.0; NULL on rows folded from older events (the day of `created_at`). */
   document_date: string | null
+  /** 2.1, kind `refund` only. */
+  refund_id: string | null
+  refund_status: string | null
   created_at: number
   updated_at: number
 }
@@ -374,13 +430,17 @@ export interface TransactionDto {
   invoice_number: number
   customer_id: string
   customer_name: string | null
+  /** `payment`, or `refund` (2.1: a succeeded refund, its amount negative). */
   kind: string
   amount_cents: number
   currency: string
   method: string | null
   reference: string | null
+  /** For a refund: the payment it gives back. */
   payment_id: string | null
-  /** The day of the payment. */
+  /** 2.1: the refund's id, for kind `refund`; null for a payment. */
+  refund_id: string | null
+  /** The day of the payment (or refund). */
   document_date: DocumentDate
   created_at: number
 }

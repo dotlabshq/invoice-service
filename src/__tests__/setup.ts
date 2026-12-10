@@ -55,9 +55,9 @@ export function makeServiceToken(name = 'svc'): string {
 /** What a role is allowed by this service's manifest, the way org-service would answer. */
 const BY_ROLE: Record<string, string[]> = {
   viewer: ['invoice.read'],
-  member: ['invoice.read', 'invoice.write', 'invoice.finalize', 'invoice.record_payment', 'invoice.void', 'invoice.mirror'],
-  admin: ['invoice.read', 'invoice.write', 'invoice.finalize', 'invoice.record_payment', 'invoice.void', 'invoice.mirror', 'invoice.fiscal_update', 'invoice.configure'],
-  owner: ['invoice.read', 'invoice.write', 'invoice.finalize', 'invoice.record_payment', 'invoice.void', 'invoice.mirror', 'invoice.fiscal_update', 'invoice.configure'],
+  member: ['invoice.read', 'invoice.write', 'invoice.finalize', 'invoice.record_payment', 'invoice.refund_record', 'invoice.void', 'invoice.mirror'],
+  admin: ['invoice.read', 'invoice.write', 'invoice.finalize', 'invoice.record_payment', 'invoice.refund_record', 'invoice.void', 'invoice.mirror', 'invoice.fiscal_update', 'invoice.configure'],
+  owner: ['invoice.read', 'invoice.write', 'invoice.finalize', 'invoice.record_payment', 'invoice.refund_record', 'invoice.void', 'invoice.mirror', 'invoice.fiscal_update', 'invoice.configure'],
 }
 
 export interface FakeOrgOptions {
