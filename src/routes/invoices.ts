@@ -10,6 +10,7 @@ import { documentDateFromMs, parseDocumentDate } from '@baseworks/core/document-
 import { requireOrg } from '@baseworks/org/hono'
 import { auditOf, requireAuth } from '../lib/auth.js'
 import { permit, type OrgAccess } from '../lib/org.js'
+import { alwaysReady, type Readiness } from '../lib/ready.js'
 import { StoreError, type Store } from '../store.js'
 
 const LineSchema = z.object({
@@ -164,8 +165,10 @@ function fail(err: unknown): never {
  * forwarding the REALM token of the request (never the raw `Authorization` header: an API token must not travel
  * past the first service), and its name is snapshotted onto the invoice (an invoice is a point-in-time record).
  */
-export function invoicesRouter(store: Store, orgBaseUrl: string, org: OrgAccess, customersBaseUrl: string) {
+export function invoicesRouter(store: Store, orgBaseUrl: string, org: OrgAccess, customersBaseUrl: string, ready: Readiness = alwaysReady('invoice-service')) {
   const app = new Hono()
+  // Every route here reads or writes foldbase: until the projections are registered, 503 not_ready (never a 500).
+  app.use('*', ready.gate())
   app.use('*', requireAuth)
   app.use('*', requireOrg({ base_url: orgBaseUrl }))
 
@@ -303,8 +306,8 @@ export function invoicesRouter(store: Store, orgBaseUrl: string, org: OrgAccess,
   // `refund_id`, the same rule as pay-service's. A refund id with a provider prefix (`stripe:re_…`, anything that is not
   // `manual:`) is a provider's refund: only a service may create or change it (403 `provider_refund`), as only a service
   // may say what a provider did. A person (an admin: `invoice.refund_record`) records `manual:` refunds, never on a mirror
-  // and never on a payment a provider recorded (both the store's to refuse). Service callers pass the permission as on
-  // the payment route.
+  // and never on a payment a provider recorded (both the store's to refuse). A service passes `permit` when the manifest
+  // names it for `invoice.refund_record` (stripe; ADR 0013 D6), as on the payment route.
   app.put('/invoices/:ref/payments/:payment_id/refunds/:refund_id', permit(org, 'invoice.refund_record'), zValidator('json', RefundSchema), async (c) => {
     const refund_id = c.req.param('refund_id')
     const isService = (c.get('principal') as { kind?: string } | undefined)?.kind === 'service'

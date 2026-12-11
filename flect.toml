@@ -6,5 +6,21 @@ image = "ghcr.io/dotlabshq/invoice-service:0.1.0"
 # foldbase (tenant = org id, set per request). Depends on org-service (PDP /
 # membership) and customers-service (customer resolution on create/update).
 [env]
-# FOLDBASE_SERVICE_URL, FOLDBASE_TOKEN — injected at deploy.
+# FOLDBASE_SERVICE_URL — injected at deploy.
+# FOLDBASE_TOKEN — DEPRECATED (2.2.0, removed in 3.0): a fixed foldbase token. Unset, invoice asks auth-service for a
+#   token for audience `foldbase` with its credential below (auth: AUTH_SERVICE_AUDIENCES=foldbase=…,invoice; foldbase
+#   0.6.0 with FOLDBASE_JWKS_URI). Set, it is used as before and the boot logs a deprecation line.
 # ORG_SERVICE_URL, CUSTOMERS_SERVICE_URL — injected via service bindings.
+# AUTH_URL, AUTH_JWKS_URI, AUTH_ISSUER, AUTH_AUDIENCE — the realm's auth-service (bwt_ exchange, token verification).
+#   JWT_SECRET is not read (ES256 only).
+# One credential at auth, for every call invoice makes as itself (org registration, its foldbase token):
+#   SERVICE_PRIVATE_KEY — (2.2.0) its key pair's private half (method B; `keygen service invoice` in auth-service; the
+#     public half goes in auth's AUTH_SERVICE_KEYS). Needs AUTH_ISSUER. Set, the secret is not used.
+#   INVOICE_SERVICE_CLIENT_SECRET — else, its secret at auth-service (`invoice:<secret>` in AUTH_SERVICE_CLIENTS there).
+#   INVOICE_SERVICE_CLIENT_ID (default invoice). INVOICE_PERMISSION_CACHE_SECONDS (15) is optional.
+# Service callers (2.2.0, ADR 0013 D6): INVOICE_ACTIONS names who may call each action as themselves (stripe reads,
+#   mirrors, records payments and refunds; `product`, the realm's product backend, reads, drafts and finalizes).
+#   A product calls as `product` only when mapped: SERVICE_CALLERS=product:<its client id> (driptab: product:driptab).
+#   SERVICE_CALLERS — `<name>:<client id>,…` when a caller's client id is neither its name nor `<name>-service`.
+#   ENFORCE_SERVICE_ACTIONS — `1` refuses an unlisted service call (403); unset logs `service_call_not_listed`.
+# Health: /healthz is liveness (200, with `ready`); /readyz is readiness (503 not_ready until the projections are registered).

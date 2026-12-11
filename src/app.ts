@@ -4,6 +4,7 @@ import { serviceManifest } from '@baseworks/core/service'
 import type { FoldBase } from '@baseworks/foldbase'
 import { PROJECTIONS, POLICIES } from '@baseworks/invoice/projections'
 import { invoicesRouter } from './routes/invoices.js'
+import { alwaysReady, type Readiness } from './lib/ready.js'
 import { orgAccess, type OrgAccess } from './lib/org.js'
 import { StoreError, createStore } from './store.js'
 
@@ -44,12 +45,16 @@ const onError = (err: Error, c: Context) => {
  * test hands one in). `customersBaseUrl` is customers-service (invoices reference a customer, resolved + validated
  * on create/update).
  */
-export function createApp(fb: FoldBase, orgBaseUrl: string, customersBaseUrl: string, opts: { org?: OrgAccess; claim_lease_ms?: number } = {}): Hono {
+export function createApp(fb: FoldBase, orgBaseUrl: string, customersBaseUrl: string, opts: { org?: OrgAccess; claim_lease_ms?: number; ready?: Readiness } = {}): Hono {
   const store = createStore(fb, opts.claim_lease_ms === undefined ? {} : { claim_lease_ms: opts.claim_lease_ms })
   const org = opts.org ?? orgAccess(orgBaseUrl)
+  // Without one, the caller registered the projections before building the app.
+  const ready = opts.ready ?? alwaysReady('invoice-service')
   const app = new Hono()
 
-  app.get('/healthz', (c) => c.json({ ok: true, service: 'invoice-service' }))
+  // Liveness: 200 while the process runs, and whether it is ready yet. Readiness: /readyz, 503 until ready.
+  app.get('/healthz', (c) => c.json({ ok: true, service: 'invoice-service', ready: ready.ready }))
+  app.get('/readyz', (c) => ready.readyz(c))
 
   // The mounts (workspace ADR 0003):
   //
@@ -86,7 +91,7 @@ export function createApp(fb: FoldBase, orgBaseUrl: string, customersBaseUrl: st
     }
   }
 
-  const router = invoicesRouter(store, orgBaseUrl, org, customersBaseUrl)
+  const router = invoicesRouter(store, orgBaseUrl, org, customersBaseUrl, ready)
 
   const api = new Hono()
   api.get('/.well-known/service', manifest)

@@ -26,7 +26,8 @@ The mounts follow the workspace ADR 0003:
 | Mount | What |
 |---|---|
 | `/api` | The API, discovery (`/api/.well-known/service`) and the contract (`/api/openapi.yaml`). A gateway publishes it at `/v1/invoice`, replacing that prefix with `/api`. |
-| `/healthz` | Liveness, at the root only. |
+| `/healthz` | Liveness, at the root only: 200 while the process runs; `ready: true\|false` (2.2.0). |
+| `/readyz` | Readiness (2.2.0), at the root only: 200 once the projections are registered with foldbase, else `503 not_ready` with `Retry-After`. Until then the API answers the same 503 on every mount. |
 | `/ui`, `/_` | Not mounted: this service has no pages and no service-to-service routes yet. |
 | `/` and `/v1` | **Legacy aliases** of the same routes, with the same gates, for callers that predate `/api` (stripe-service and billing-service through the published client, a gateway that strips `/v1/invoice` without adding `/api`). They go once every caller names `/api`. |
 
@@ -145,9 +146,32 @@ the same person's session, read-only token and agent get different answers.
 | `invoice.fiscal_update` | admin | write | the fiscal state, and the external number of an issued invoice; nobody gets it by being able to write |
 | `invoice.configure` | admin | write | the numbering series |
 
-A read-only credential (a read-only API token, an agent or key with read access) can read and never write. A service token
-is a plane caller acting as itself (stripe-service records payments and refunds this way): it is not asked about, and which services may
-do what is not narrowed yet.
+A read-only credential (a read-only API token, an agent or key with read access) can read and never write.
+
+A **service** token is a realm caller acting as itself (2.2.0, workspace ADR 0013 D6). org-service is not asked about
+it; invoice checks it against its own manifest, `INVOICE_ACTIONS[action].services`, locally
+(`@baseworks/auth/service-callers`):
+
+| Action | Services that may call it as themselves | Why (the callers' code, 2026-12-11) |
+|---|---|---|
+| `invoice.read` | `stripe`, `product` | stripe reads an invoice for a checkout and for refunds, and pay-service reads it with stripe's token when stripe charges; a product backend lists a customer's invoices (today driptab's billing page) |
+| `invoice.write` | `product` | billing-service drafts the invoice of a subscription with the token of its caller: driptab's api, as itself, when it opens or cancels an invoice-collected subscription |
+| `invoice.finalize` | `product` | the same draft, finalized |
+| `invoice.record_payment` | `stripe` | stripe records a card payment on the invoice it settles |
+| `invoice.refund_record` | `stripe` | stripe records a refund made at Stripe |
+| `invoice.mirror` | `stripe` | stripe keeps a copy of a Stripe invoice |
+| `invoice.void`, `invoice.fiscal_update`, `invoice.configure` | none | no service calls them as itself |
+
+A name matches the caller's `sub` (its client id at auth) when it is the same, when it is the name with `-service`
+(`stripe-service`), or when the realm maps it: `SERVICE_CALLERS=stripe:<client id>,…`. **`product`** is a role, not a
+name: invoice serves every product, so the realm says which clients are its product backends,
+`SERVICE_CALLERS=product:driptab` (several: repeat the entry); it matches nothing else, not even a client called
+`product` or `product-service`. billing-service is not named: it never calls invoice as itself, it passes on the token of
+the request it serves. **2.2.0 does not refuse**: a service call the list does not name is allowed and logged as one
+JSON line `{"level":"warn","event":"service_call_not_listed","service":"invoice","caller":…,"action":…,"route":…,"org_id":…,"enforced":false}`,
+so a realm sees its real callers first. `ENFORCE_SERVICE_ACTIONS=1` makes it `403 { error: "forbidden", reason:
+"service_not_allowed", permission }`; 3.0 refuses by default. Rules about data are unchanged: only a service records a
+provider's refund.
 
 Who is acting is on every event: each emit carries the audit envelope of the request (`auditOf(c, { org_id })`), and the
 event's `actor` is `user:<id>`, `agent:<name>@<handle>`, `machine:<key>@<org>` or `service:<name>`.
@@ -324,14 +348,18 @@ with the fallback) and after org-service, which must know how to register apps.
 | Variable | |
 |---|---|
 | `FOLDBASE_SERVICE_URL` | the shared foldbase |
+| `FOLDBASE_TOKEN` | **deprecated (2.2.0), removed in 3.0.** A fixed foldbase token. Set: used as before, and the boot logs one deprecation line. Unset: invoice asks auth for a token for audience `foldbase` with its own credential (below), renewed before it ends; auth must list invoice in `AUTH_SERVICE_AUDIENCES=foldbase=…,invoice` (auth-service 2.9.0 or later) and foldbase must verify through auth's JWKS (`FOLDBASE_JWKS_URI`, foldbase 0.6.0). Neither a token nor a credential: no token, for a foldbase without auth |
 | `ORG_SERVICE_URL` | org-service's own address (membership, permissions, registration) |
 | `CUSTOMERS_SERVICE_URL` | customers-service (its `/` mount or `/api`) |
-| `AUTH_URL` | auth-service's API: accepts `bwt_` API tokens (the exchange) and gives this service its own token to register with |
-| `INVOICE_SERVICE_CLIENT_ID` | the name it registers as; default `invoice` |
-| `INVOICE_SERVICE_CLIENT_SECRET` | its secret at auth-service (`AUTH_SERVICE_CLIENTS`) |
+| `AUTH_URL` | auth-service's API: accepts `bwt_` API tokens (the exchange) and gives this service its own tokens (org registration, foldbase) |
+| `AUTH_JWKS_URI`, `AUTH_ISSUER`, `AUTH_AUDIENCE` | verify realm tokens (ES256 only since `@baseworks/auth` 3.0; `JWT_SECRET` is not read) |
+| `INVOICE_SERVICE_CLIENT_ID` | its client id at auth: the name it registers as; default `invoice` |
+| `SERVICE_PRIVATE_KEY` | (2.2.0) its key pair's private half (method B, workspace ADR 0013 D4): EC P-256, PKCS#8 PEM or base64 of it, from `keygen service invoice` in auth-service, whose public half goes in auth's `AUTH_SERVICE_KEYS`. Set, the secret below is not sent. Needs `AUTH_ISSUER` |
+| `INVOICE_SERVICE_CLIENT_SECRET` | its secret at auth-service (method A, `invoice:<secret>` in `AUTH_SERVICE_CLIENTS`). The one credential for every call invoice makes as itself: org registration and its foldbase token |
+| `SERVICE_CALLERS` | (2.2.0) `<name>:<client id>,…` when a calling service's client id in this realm is neither its name nor `<name>-service`, and `product:<client id>` for the realm's product backends; the same value in every service |
+| `ENFORCE_SERVICE_ACTIONS` | (2.2.0) `1`: refuse a service call `INVOICE_ACTIONS` does not list (403). Unset: allow and log `service_call_not_listed` |
 | `INVOICE_PERMISSION_CACHE_SECONDS` | how long a permission answer is kept; default 15 |
 | `APP_PUBLIC_URL` | the origin it tells org-service it lives at (optional) |
-| `JWT_SECRET` | only in a realm still on the shared secret |
 | `PORT` | default 3000 |
 
 ## MCP tools
@@ -345,6 +373,12 @@ with the fallback) and after org-service, which must know how to register apps.
 `pnpm test`: the principal matrix (every write route × every kind of principal, refused writes store nothing), the audit
 envelope per kind, old-shaped events beside new ones, the surfaces, the source grep, and
 `src/__tests__/e2e/realm.e2e.test.ts`: real auth, iam, org and customers in one process. `refunds.test.ts` covers 2.1.
+Since 2.2.0 the e2e's foldbase (the Go binary) verifies through auth's JWKS only (`FOLDBASE_REQUIRE_JWKS=1`; auth is also
+served on a local port for it), and invoice has no `FOLDBASE_TOKEN`: it gets its foldbase token from auth, once with its
+client secret and once (a second invoice) with a key pair, and foldbase refuses a realm-audience token and an HS256 one.
+The unit suite verifies tokens through a local JWKS (`@baseworks/auth/testing`); its foldbase still runs on its own HS256
+secret (foldbase's standalone mode). `service-callers.test.ts`, `readiness.test.ts`, `foldbase-token.test.ts` and
+`no-shared-secret.test.ts` cover 2.2.0.
 
 ## Run
 

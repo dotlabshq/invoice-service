@@ -6,8 +6,7 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 import { addDays, todayUtc } from '@baseworks/core/document-date'
 import { FoldBase } from '@baseworks/foldbase'
-import { signHs256Jwt } from '@baseworks/auth/jwt'
-import { JWT_SECRET, bootTestFoldBase, fakeOrgService, makeServiceToken, makeTestApp, makeToken, newOrgId, type TestFoldBase } from './setup.js'
+import { realm, bootTestFoldBase, fakeOrgService, makeServiceToken, makeTestApp, makeToken, newOrgId, type TestFoldBase } from './setup.js'
 import { paymentTxnId } from '../store.js'
 
 type App = Awaited<ReturnType<typeof makeTestApp>>
@@ -353,7 +352,7 @@ describe('the fiscal state', () => {
   it('a read-only credential and a person\'s read-only token are refused, and nothing is stored', async () => {
     const id = await finalized()
     const n = (await events()).length
-    const ro = signHs256Jwt({ sub: 'u-ada', type: 'human', kind: 'human', via: 'token', access: ['read'] } as never, JWT_SECRET, 3600)
+    const ro = realm.sign({ sub: 'u-ada', type: 'human', kind: 'human', via: 'token', access: ['read'] }, 3600)
     expect((await put(`/invoices/${id}/fiscal`, { status: 'queued' }, { token: ro })).status).toBe(403)
     expect((await events()).length).toBe(n)
   })

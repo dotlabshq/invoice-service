@@ -5,8 +5,7 @@
 import { createHash } from 'node:crypto'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 import { FoldBase } from '@baseworks/foldbase'
-import { signHs256Jwt } from '@baseworks/auth/jwt'
-import { JWT_SECRET, bootTestFoldBase, fakeOrgService, makeToken, newOrgId, type TestFoldBase } from './setup.js'
+import { realm, bootTestFoldBase, fakeOrgService, makeToken, newOrgId, type TestFoldBase } from './setup.js'
 import { createApp, registerDefinitions } from '../app.js'
 
 type J = Record<string, any>
@@ -179,7 +178,7 @@ describe('by state', () => {
 })
 
 describe('the permission is invoice.fiscal_update', () => {
-  const sign = (claims: Record<string, unknown>) => signHs256Jwt(claims as never, JWT_SECRET, 3600)
+  const sign = (claims: Record<string, unknown>) => realm.sign(claims, 3600)
 
   it('who can write, finalize and void but lacks it is refused and nothing is stored; an admin has it', async () => {
     const id = await finalized()

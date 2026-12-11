@@ -28,6 +28,17 @@ info:
     refused every action but `invoice.read` with `403 forbidden` and `permission`. Until the registration has
     succeeded everybody is refused.
 
+    **A service calling as itself** (`type: service`, 2.2.0) is not asked of
+    org-service: each action names the services that may call it (`services` in
+    the manifest: stripe for `invoice.read`, `invoice.record_payment`,
+    `invoice.refund_record` and `invoice.mirror`; `product`, the realm's product
+    backend mapped by `SERVICE_CALLERS=product:<client id>`, for `invoice.read`,
+    `invoice.write` and `invoice.finalize`). Unlisted calls are allowed and logged
+    in 2.2.0; with `ENFORCE_SERVICE_ACTIONS=1` they get 403 `forbidden` with
+    `reason: service_not_allowed` and `permission`. Until its projections are
+    registered with foldbase the service answers every API route with 503
+    `not_ready` and `Retry-After`.
+
     **Every field is snake_case** (workspace ADR 0003). Until 0.3.0 the names
     were camelCase; a request body that still uses them (`customerId`,
     `unitPriceCents`, `productId`, `issuedAt`, `dueAt`, `amountCents`) is read the
@@ -102,9 +113,19 @@ paths:
     get:
       tags: [discovery]
       summary: Liveness (at the service root, not under /api)
+      description: 200 while the process runs; `ready` says whether the projections are registered yet (2.2.0).
       security: []
       responses:
-        "200": { description: ok }
+        "200": { description: "ok: `{ ok: true, service, ready }`" }
+
+  /readyz:
+    get:
+      tags: [discovery]
+      summary: Readiness (2.2.0, at the service root, not under /api)
+      security: []
+      responses:
+        "200": { description: "ready: `{ ready: true, service }`" }
+        "503": { description: "not_ready: the projections are not registered with foldbase yet; `Retry-After` says when to ask again" }
 
   /.well-known/service:
     get:

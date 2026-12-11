@@ -2,7 +2,8 @@ import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { randomUUID } from 'node:crypto'
 import { FoldBase } from '@baseworks/foldbase'
-import { parseJwtPayload, signHs256Jwt } from '@baseworks/auth/jwt'
+import { parseJwtPayload } from '@baseworks/auth/jwt'
+import { testRealm } from '@baseworks/auth/testing'
 import { INVOICE_ACTIONS, type InvoiceAction } from '../lib/org.js'
 // The foldbase conformance harness boots the Go binary as a private sibling.
 // @ts-expect-error — plain ESM helper, no types
@@ -12,7 +13,14 @@ import { createApp, registerDefinitions } from '../app.js'
 const here = dirname(fileURLToPath(import.meta.url))
 const FB_SECRET = 'invoice-service-foldbase-secret-32chr'
 
-export const JWT_SECRET = 'test-secret-32-chars-long-enough!'
+/**
+ * The realm the tests' tokens come from: an ES256 key and its JWKS on a local
+ * port (`@baseworks/auth/testing`). The service verifies through
+ * `AUTH_JWKS_URI` only, as in a real realm (ADR 0013; no shared secret).
+ * foldbase below still runs on its own HS256 secret: that is foldbase's
+ * standalone mode, kept for unit suites (ADR 0013, code check item 3).
+ */
+export const realm = await testRealm()
 export const USER_ID = 'user-test-001'
 
 /**
@@ -25,7 +33,8 @@ export const USER_ID = 'user-test-001'
  */
 export const newOrgId = (): string => `org-${randomUUID()}`
 
-process.env['JWT_SECRET'] = JWT_SECRET
+process.env['AUTH_JWKS_URI'] = realm.jwks_uri
+delete process.env['JWT_SECRET']
 
 export interface TestFoldBase {
   base: string
@@ -45,11 +54,11 @@ export async function bootTestFoldBase(): Promise<TestFoldBase> {
 }
 
 export function makeToken(userId = USER_ID): string {
-  return signHs256Jwt({ sub: userId, type: 'human' }, JWT_SECRET, 3600)
+  return realm.sign({ sub: userId, type: 'human' }, 3600)
 }
 
 export function makeServiceToken(name = 'svc'): string {
-  return signHs256Jwt({ sub: name, type: 'service' }, JWT_SECRET, 3600)
+  return realm.sign({ sub: name, type: 'service' }, 3600)
 }
 
 /** What a role is allowed by this service's manifest, the way org-service would answer. */

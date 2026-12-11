@@ -1,6 +1,7 @@
 import type { MiddlewareHandler } from 'hono'
-import { signHs256Jwt } from '@baseworks/auth/jwt'
 import { credentialKey } from '@baseworks/auth/principal'
+import { serviceCallers, serviceNotAllowed } from '@baseworks/auth/service-callers'
+import { serviceIdentity, type ServiceTokens } from '@baseworks/auth/service-token'
 import { can, type PermissionSet } from '@baseworks/core/permissions'
 import { createOrgClient, permissionReader } from '@baseworks/org'
 
@@ -17,32 +18,63 @@ import { createOrgClient, permissionReader } from '@baseworks/org'
  * permissions, so a person is refused everything. Closed, not open.
  *
  *   ORG_SERVICE_URL                  org-service's own address (not a gateway's)
- *   AUTH_URL                         auth-service's API, for this service's own token
- *   INVOICE_SERVICE_CLIENT_ID      default `invoice`: the name it registers as
- *   INVOICE_SERVICE_CLIENT_SECRET  its secret at auth-service (AUTH_SERVICE_CLIENTS)
+ *   AUTH_URL                         auth-service's API, for this service's own tokens
+ *   INVOICE_SERVICE_CLIENT_ID      default `invoice`: the name it registers as, its client id at auth
+ *   SERVICE_PRIVATE_KEY            its key pair's private half (method B, ADR 0013 D4); with it the
+ *                                  secret below is not used. Needs AUTH_ISSUER.
+ *   INVOICE_SERVICE_CLIENT_SECRET  its secret at auth-service (method A, AUTH_SERVICE_CLIENTS)
  *   INVOICE_PERMISSION_CACHE_SECONDS  how long an answer is kept; default 15
+ *
+ * A service calling as itself is checked against `INVOICE_ACTIONS[action].services`
+ * here, with no question to org-service (ADR 0013 D6); see `permit()`.
+ *
+ *   SERVICE_CALLERS            `<name>:<client id>,…` when a caller's client id in this realm is not its
+ *                              name (or `<name>-service`); shared name, the same value in every service.
+ *                              Also maps the role `product` to the realm's product backends.
+ *   ENFORCE_SERVICE_ACTIONS    `1`: refuse a service call the manifest does not list (403). Unset (2.2.0's
+ *                              default): allow it and log `service_call_not_listed`
  */
 
 /** The app invoice-service is, to org-service's decision point. */
 export const INVOICE_APP = 'invoice'
 
-/** What each action asks for. Registered at boot; org-service decides with it. */
+/**
+ * What each action asks for. Registered at boot; org-service decides with it for
+ * people. `services` names who may call the action as themselves (ADR 0013 D6),
+ * and this service decides that locally (`permit()`); found in the callers' code
+ * on 2026-12-11:
+ *
+ * - stripe (stripe-service): reads an invoice (`routes/stripe.ts`, a checkout for
+ *   an invoice; `lib/refunds.ts`; and through pay-service, which reads the invoice
+ *   a charge settles with the caller's own token), mirrors a Stripe invoice
+ *   (`lib/invoice-mirror.ts`), records its payment (`webhook.ts`) and the
+ *   provider's refunds (`lib/refunds.ts`).
+ * - `product`: the realm's product backend, a role and not a name; the realm maps
+ *   it, `SERVICE_CALLERS=product:driptab`, and without a mapping it matches
+ *   nobody. Today: driptab's api lists a customer's invoices (`app.ts`, the
+ *   billing page), and through billing-service, which raises invoices with the
+ *   caller's own token, drafts and finalizes one when it opens or cancels an
+ *   invoice-collected subscription (and edits the draft's metadata on a redate).
+ *
+ * billing-service is not named: it never calls as itself, it passes on the token
+ * of the request it serves, so invoice-service sees that request's caller.
+ */
 export const INVOICE_ACTIONS = {
   // Listing and reading invoices and the payment ledger.
-  'invoice.read': { min_role: 'viewer', access: 'read' },
+  'invoice.read': { min_role: 'viewer', access: 'read', services: ['stripe', 'product'] },
   // Drafting an invoice and editing a draft.
-  'invoice.write': { min_role: 'member', access: 'write' },
+  'invoice.write': { min_role: 'member', access: 'write', services: ['product'] },
   // Issuing one: it gets its number and is frozen. Its own action so a product can let people draft and not issue.
-  'invoice.finalize': { min_role: 'member', access: 'write' },
+  'invoice.finalize': { min_role: 'member', access: 'write', services: ['product'] },
   // Recording that money came in.
-  'invoice.record_payment': { min_role: 'member', access: 'write' },
+  'invoice.record_payment': { min_role: 'member', access: 'write', services: ['stripe'] },
   // Recording that a payment was given back, in part or in full, or that such a refund moved (2.1). stripe-service records
   // a provider's refunds as a service; a person (an admin) records only `manual:` refunds, on payments entered by hand.
-  'invoice.refund_record': { min_role: 'admin', access: 'write' },
+  'invoice.refund_record': { min_role: 'admin', access: 'write', services: ['stripe'] },
   // Cancelling an issued invoice.
   'invoice.void': { min_role: 'member', access: 'write' },
   // Keeping a copy of a document issued elsewhere (Stripe's invoice, a paper one): the mirror upsert.
-  'invoice.mirror': { min_role: 'member', access: 'write' },
+  'invoice.mirror': { min_role: 'member', access: 'write', services: ['stripe'] },
   // Recording where the invoice stands with a tax system, and the number another system gave an invoice already issued.
   // Its own action: nobody gets it by being able to write.
   'invoice.fiscal_update': { min_role: 'admin', access: 'write' },
@@ -61,8 +93,10 @@ export interface OrgAccess {
   permissions(bearer: string, orgId: string, credential: string): Promise<PermissionSet>
   /** Tell org-service what the actions ask for. Throws when it is refused. */
   register(): Promise<void>
-  /** This service's own identity token, for the calls it makes as itself (registering with org and webhooks). */
+  /** This service's own realm token, for the calls it makes as itself (registering with org). null: no identity configured. */
   ownToken(): Promise<string | null>
+  /** Its one credential at auth (ADR 0013 D5), shared with the foldbase token source; null when none is configured. */
+  tokens: ServiceTokens | null
 }
 
 type Env = Record<string, string | undefined>
@@ -71,26 +105,12 @@ export function orgAccess(baseUrl: string, env: Env = process.env, fetchImpl?: t
   const ttl = Number(env['INVOICE_PERMISSION_CACHE_SECONDS'] ?? 15)
   const remembered = permissionReader({ ttl_seconds: Number.isFinite(ttl) ? ttl : 15 })
   const client = (token: string) => createOrgClient({ base_url: baseUrl, token, ...(fetchImpl ? { fetch: fetchImpl } : {}) })
-  const doFetch = (...a: Parameters<typeof fetch>) => (fetchImpl ?? globalThis.fetch)(...a)
+  // One credential, any audience: the realm token here, the foldbase one in index.ts.
+  const tokens = invoiceIdentity(env, fetchImpl)
 
   /** This service's own identity, for the one call it makes as itself. */
   async function ownToken(): Promise<string | null> {
-    const id = env['INVOICE_SERVICE_CLIENT_ID'] ?? INVOICE_APP
-    const authUrl = (env['AUTH_URL'] ?? '').replace(/\/+$/, '')
-    const secret = env['INVOICE_SERVICE_CLIENT_SECRET']
-    if (authUrl && secret) {
-      const res = await doFetch(`${authUrl}/service-token`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ client_id: id, client_secret: secret, expires_in: 300 }),
-      })
-      const data = (await res.json().catch(() => ({}))) as { token?: string }
-      return res.status === 200 && data.token ? data.token : null
-    }
-    // A realm still on the shared secret signs for itself, as every service
-    // there does. It is the legacy path and proves nothing between services.
-    const shared = env['JWT_SECRET']
-    return shared ? signHs256Jwt({ sub: id, type: 'service' }, shared, 300) : null
+    return tokens ? tokens() : null
   }
 
   return {
@@ -108,20 +128,51 @@ export function orgAccess(baseUrl: string, env: Env = process.env, fetchImpl?: t
       } as never)
     },
     ownToken,
+    tokens,
   }
 }
+
+/**
+ * invoice's identity at auth: `SERVICE_PRIVATE_KEY` (a key pair) when set, else
+ * `INVOICE_SERVICE_CLIENT_SECRET`; null with neither, or without `AUTH_URL`.
+ */
+export function invoiceIdentity(env: Env = process.env, fetchImpl?: typeof fetch): ServiceTokens | null {
+  return serviceIdentity({
+    client_id: env['INVOICE_SERVICE_CLIENT_ID'] || INVOICE_APP,
+    client_secret: env['INVOICE_SERVICE_CLIENT_SECRET'],
+    env,
+    expires_in: 300,
+    ...(fetchImpl ? { fetch: fetchImpl } : {}),
+  })
+}
+
+/** Which services may call which action as themselves: `INVOICE_ACTIONS[…].services`, decided here. */
+export const invoiceServiceCallers = (env: Env = process.env, log?: (line: string) => void) =>
+  serviceCallers({ service: INVOICE_APP, actions: INVOICE_ACTIONS, env, ...(log ? { log } : {}) })
 
 /**
  * The gate on one route: may this caller do `action` in the request's
  * organization? Runs after `requireAuth` and `requireOrg`.
  *
- * A service token is a plane caller acting as itself: `requireOrg` already let
- * it through without a membership, and there is no person to ask about. That
- * is unchanged here; which services may do what is not narrowed yet.
+ * A service token is a plane caller acting as itself: `requireOrg` let it
+ * through without a membership, and there is no person to ask org-service
+ * about. It may do `action` only if `INVOICE_ACTIONS[action].services` names it
+ * (ADR 0013 D6), checked here from the constant. In 2.2.0 a call the list does
+ * not name is still allowed and logged (`service_call_not_listed`);
+ * `ENFORCE_SERVICE_ACTIONS=1` refuses it with 403 `service_not_allowed`.
+ * Rules about data stay in the routes (a provider's refund only from a service).
  */
-export function permit(org: OrgAccess, action: InvoiceAction): MiddlewareHandler {
+export function permit(org: OrgAccess, action: InvoiceAction, callers = invoiceServiceCallers()): MiddlewareHandler {
   return async (c, next) => {
-    if (c.get('org_role') === 'service') return next()
+    if (c.get('org_role') === 'service') {
+      const decision = callers.check({
+        caller: (c.get('principal') as { id: string }).id,
+        action,
+        route: `${c.req.method} ${c.req.path}`,
+        org_id: c.get('org_id'),
+      })
+      return decision.allowed ? next() : c.json(serviceNotAllowed(action), 403)
+    }
     const auth = c.get('auth') as { principal: Parameters<typeof credentialKey>[0] }
     let set: PermissionSet
     try {
