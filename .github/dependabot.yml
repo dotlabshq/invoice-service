@@ -10,11 +10,26 @@ updates:
     groups:
       minor-and-patch:
         update-types: [minor, patch]
+    ignore:
+      # Version updates stop at minor and patch: a major is a change made by hand (in this repo, with the monorepo's
+      # lockfile). `update-types` ignores apply to version updates only, so security updates stay on, majors included.
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
   - package-ecosystem: docker
     directory: /
     schedule:
       interval: weekly
+    ignore:
+      # Version updates stop at minor and patch: a major is a change made by hand (in this repo, with the monorepo's
+      # lockfile). `update-types` ignores apply to version updates only, so security updates stay on, majors included.
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
+    ignore:
+      # Version updates stop at minor and patch: a major is a change made by hand (in this repo, with the monorepo's
+      # lockfile). `update-types` ignores apply to version updates only, so security updates stay on, majors included.
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]

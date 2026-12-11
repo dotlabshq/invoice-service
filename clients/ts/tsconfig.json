@@ -1,6 +1,12 @@
 {
-  "extends": "@baseworks/tsconfig/base",
   "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "strict": true,
+    "skipLibCheck": true,
+    "declaration": true,
+    "forceConsistentCasingInFileNames": true,
     "outDir": "./dist",
     "lib": ["ES2022", "DOM"]
   },

@@ -2,6 +2,11 @@
   "name": "@baseworks/invoice",
   "version": "2.1.0",
   "description": "Invoice capability: typed HTTP client, event catalog, projections, and CLI plugin for invoice-service (AR ledger). Contract-first, versioned with the service.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/dotlabshq/invoice-service.git",
+    "directory": "clients/ts"
+  },
   "type": "module",
   "publishConfig": {
     "access": "public"
