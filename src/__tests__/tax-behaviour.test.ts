@@ -34,7 +34,7 @@ describe('a subscription invoice, as billing raises it', () => {
   it('a 100 USD plan is invoiced as 100.00 in total, with no tax: VAT is neither added nor taken out of it', async () => {
     // plan: base_amount_cents 10000, currency USD, no usage → one line, as billing's close builds it (camelCase, as it sends today)
     const draft = await billing().create({ customerId: 'cus_1', currency: 'USD', lines: [{ description: 'pro base fee', quantity: 1, unitPriceCents: 10000 }] })
-    const fin = await billing().finalize(draft.id, { dueAt: Date.UTC(2026, 11, 15) })
+    const fin = await billing().finalize(draft.id, { dueAt: Date.now() + 30 * 86_400_000 })
     expect(fin).toMatchObject({ currency: 'USD', status: 'finalized', subtotal_cents: 10000, tax_cents: 0, total_cents: 10000, balance_cents: 10000, payment_status: 'unpaid' })
     expect(fin.lines).toHaveLength(1)
     expect(fin.lines[0]).not.toHaveProperty('tax_cents')

@@ -2,6 +2,15 @@
 
 invoice-service and `@baseworks/invoice` are versioned together.
 
+## 2.3.1
+
+- **The image says its own version.** `/.well-known/service` answered `"version": "0.0.0"`, because the image did not
+  hold the service's `package.json`; it does now.
+- **`/openapi.yaml` is served from the image.** It answered 404 for the same reason.
+- CI and the image release start the image and check both before it is pushed.
+- A test used a fixed due date (2026-12-15) and failed once that day had passed; it now counts from today.
+- Dependency updates since 2.3.0: `@hono/zod-validator` 0.9.1.
+
 ## 2.3.0
 
 Workspace ADR 0014 and Flect RFC-0023: inside a realm a service is reached by its name. A minor: a
