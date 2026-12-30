@@ -2,6 +2,12 @@
 
 invoice-service and `@baseworks/invoice` are versioned together.
 
+## 2.3.2
+
+- The image upgrades busybox (CVE-2026-124747 in the base image's 1.38.0-r9).
+- The node:22-alpine base image moves to digest `83d923b`.
+- No change to the service.
+
 ## 2.3.1
 
 - **The image says its own version.** `/.well-known/service` answered `"version": "0.0.0"`, because the image did not
